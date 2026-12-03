@@ -2,8 +2,10 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 7.0 High-RAM (v70) - Blender 4.5+ compatible (including Blender 5.0+)
-Merged release combining all v5.9 and v6.7 features with full backward compatibility.
+Version: 9.2 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.2): Tapered trunk base. Short vertical wall at the tile edge, sloped
+  underside, narrower base enclosing the mounting holes. Overlays that dip
+  below the new underside are clipped to match.
 
 COMPATIBILITY:
 - Blender 4.5+: Uses FAST boolean solver, legacy STL exporter addon
@@ -35,7 +37,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 1, 0),
+    "version": (9, 2, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -575,6 +577,45 @@ class DEMPrintProperties(PropertyGroup):
         max=25.0
     )
     
+    # Tapered "trunk" base (v9.2)
+    use_trunk_base: BoolProperty(
+        name="Tapered Trunk Base",
+        description="Undercut the tile sides. Keeps a short vertical wall at the top edge, "
+                    "then slopes the underside inward to a narrower base (the trunk) that "
+                    "encloses the mounting holes. Stops tall side walls from bowing and "
+                    "keeps neighboring tiles from touching below the top band",
+        default=False
+    )
+    
+    trunk_edge_wall: FloatProperty(
+        name="Edge Wall (mm)",
+        description="Height of the vertical wall just below the terrain surface at each "
+                    "tile edge, before the underside starts sloping inward",
+        default=2.5,
+        min=0.8,
+        max=10.0
+    )
+    
+    trunk_overhang_angle: FloatProperty(
+        name="Overhang Angle (deg)",
+        description="Slope of the underside, measured from vertical. 45 prints without "
+                    "supports on most printers. Where two sides meet at a corner the "
+                    "valley comes out about 10 degrees flatter",
+        default=45.0,
+        min=20.0,
+        max=60.0
+    )
+    
+    trunk_hole_margin: FloatProperty(
+        name="Wall Past Holes (mm)",
+        description="Material between the outer edge of each mounting hole and the outside "
+                    "of the trunk. The trunk size follows from the hole position and "
+                    "diameter set under Mounting Holes",
+        default=4.0,
+        min=1.0,
+        max=20.0
+    )
+    
     # Building shapefile support
     add_buildings: BoolProperty(
         name="Add Buildings",
@@ -996,7 +1037,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.1")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.2")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -1280,7 +1321,10 @@ class DEMPRINT_OT_Process(Operator):
                         print(f"✓ North arrow debossed (no filename)")
             
             # Step 10: Add alignment cutouts
-            if props.add_alignment_cutouts:
+            if props.add_alignment_cutouts and props.use_trunk_base:
+                print("  Skipping bowtie cutouts: they sit on the bottom edge, which the "
+                      "tapered trunk base removes")
+            elif props.add_alignment_cutouts:
                 self.report({'INFO'}, "Step 10/12: Adding bowtie alignment cutouts...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 self.add_alignment_cutouts(context, dem_obj, props)
@@ -1292,6 +1336,19 @@ class DEMPRINT_OT_Process(Operator):
                 self.report({'INFO'}, "Adding mounting holes...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 self.add_mounting_holes(context, dem_obj, props)
+            
+            # Step 10c: Tapered trunk base (undercut sides, clip overlays to match)
+            if props.use_trunk_base:
+                self.report({'INFO'}, "Shaping tapered trunk base...")
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                self.shape_trunk_base(context, dem_obj,
+                                      [building_obj, road_obj, trail_obj, runway_obj,
+                                       taxiway_obj, fence_obj, labels_obj, water_obj],
+                                      props)
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                if dem_obj is None or len(dem_obj.data.vertices) == 0:
+                    self.report({'ERROR'}, "Trunk base destroyed the terrain mesh!")
+                    return {'CANCELLED'}
             
             # Step 11: Scale to print size
             self.report({'INFO'}, "Step 11/12: Scaling to print size...")
@@ -6689,6 +6746,321 @@ class DEMPRINT_OT_Process(Operator):
         bpy.data.objects.remove(holes_obj, do_unlink=True)
         print(f"✓ Mounting holes added (4 corners)")
     
+    def shape_trunk_base(self, context, dem_obj, overlay_objs, props):
+        """Undercut the tile sides into a tapered "trunk" base.
+
+        A plain tile is a box: terrain on top, four vertical walls, flat bottom.
+        Tall thin walls over sparse infill cool unevenly and bow in or out, so
+        neighboring tiles stop meeting cleanly at the top surface.
+
+        This step keeps only a short vertical wall (props.trunk_edge_wall) just
+        below the terrain surface at each tile edge. Below that the underside
+        slopes inward at props.trunk_overhang_angle (from vertical) until it
+        reaches the trunk: a vertical-walled block whose footprint encloses the
+        four mounting holes with props.trunk_hole_margin of material outside
+        each hole. Tiles then touch only along the thin top band.
+
+        How: build an "envelope" solid whose underside is a height field L(x,y)
+        and whose top is above everything, then INTERSECT the terrain (and every
+        overlay object) with it. L(x,y) is:
+          - (terrain height at the nearest edge point) - edge wall - u*cot(angle)
+            for points within the trunk inset of an edge, where u is the
+            distance in from that edge (max of the edges at corners);
+          - below the flat base everywhere inside the trunk;
+          - never closer than a minimum skin to the terrain surface above it.
+
+        All distances are in DEM units, converted from final-print mm with the
+        same width ratio used by scale_object().
+        """
+        import numpy as np
+        from mathutils.bvhtree import BVHTree
+
+        dem_obj_name = dem_obj.name
+        mw = dem_obj.matrix_world
+        bbox = [mw @ Vector(c) for c in dem_obj.bound_box]
+        min_x = min(v.x for v in bbox); max_x = max(v.x for v in bbox)
+        min_y = min(v.y for v in bbox); max_y = max(v.y for v in bbox)
+        base_z = min(v.z for v in bbox)
+        top_z = max(v.z for v in bbox)
+        width = max_x - min_x
+        height = max_y - min_y
+
+        # DEM units per final-print millimetre
+        k = width / props.output_width
+
+        band = props.trunk_edge_wall * k
+        cot = 1.0 / math.tan(math.radians(props.trunk_overhang_angle))
+        hole_r = (props.mounting_hole_diameter / 2.0) * k
+        margin = props.trunk_hole_margin * k
+        pct = props.mounting_hole_inset / 100.0
+        ix = width * pct - hole_r - margin    # trunk inset from W/E edges
+        iy = height * pct - hole_r - margin   # trunk inset from S/N edges
+
+        step = 0.5 * k      # envelope grid spacing (0.5 mm at print scale)
+        eps = 0.02 * k      # width of the near-vertical step at the trunk wall
+        skin = 1.2 * k      # minimum material between underside and terrain top
+        drop = 1.0 * k      # envelope floor sits this far below the flat base
+        out = 2.0 * k       # envelope extends this far past the tile edges
+        tiny = 0.01 * k     # edge samples are taken this far inside the tile
+
+        print(f"  Tile: {width/k:.1f} x {height/k:.1f} mm, "
+              f"edge wall {props.trunk_edge_wall:.1f} mm, "
+              f"overhang {props.trunk_overhang_angle:.0f} deg")
+        print(f"  Trunk inset: {ix/k:.1f} mm (W/E), {iy/k:.1f} mm (S/N) "
+              f"-> trunk footprint {(width-2*ix)/k:.1f} x {(height-2*iy)/k:.1f} mm")
+
+        if ix < 1.0 * k or iy < 1.0 * k:
+            print("  WARNING: trunk inset is under 1 mm (holes too close to the "
+                  "edge or Wall Past Holes too large). Skipping trunk base.")
+            return False
+
+        # --- Grid coordinates: uniform spacing plus exact break lines ----------
+        def axis(lo, hi, inset):
+            special = [lo, hi, lo + inset, lo + inset + eps,
+                       hi - inset - eps, hi - inset]
+            uni = np.arange(lo - out, hi + out + step * 0.5, step)
+            keep = [u for u in uni
+                    if min(abs(u - s) for s in special) > eps * 1.5]
+            return np.array(sorted(keep + special))
+
+        xs = axis(min_x, max_x, ix)
+        ys = axis(min_y, max_y, iy)
+        nx, ny = len(xs), len(ys)
+
+        # --- Terrain sampling (top surface, first hit from above) -------------
+        depsgraph = context.evaluated_depsgraph_get()
+        bvh = BVHTree.FromObject(dem_obj, depsgraph)
+        inv = mw.inverted()
+        ray_dir = (inv.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        ray_z = top_z + 10.0 * k
+
+        def sample(x, y):
+            x = min(max(x, min_x + tiny), max_x - tiny)
+            y = min(max(y, min_y + tiny), max_y - tiny)
+            hit, _n, _i, _d = bvh.ray_cast(inv @ Vector((x, y, ray_z)), ray_dir)
+            if hit is None:
+                return np.nan
+            return (mw @ hit).z
+
+        def edge_profile(coords, fixed_is_x, fixed):
+            # Lowest terrain height within +/- half a grid step of each sample,
+            # so the edge wall is never shorter than requested between samples.
+            prof = np.empty(len(coords))
+            for i, c in enumerate(coords):
+                vals = []
+                for d in (-0.5 * step, 0.0, 0.5 * step):
+                    z = sample(fixed, c + d) if fixed_is_x else sample(c + d, fixed)
+                    if not np.isnan(z):
+                        vals.append(z)
+                prof[i] = min(vals) if vals else np.nan
+            return prof
+
+        prof_w = edge_profile(ys, True, min_x)
+        prof_e = edge_profile(ys, True, max_x)
+        prof_s = edge_profile(xs, False, min_y)
+        prof_n = edge_profile(xs, False, max_y)
+
+        X, Y = np.meshgrid(xs, ys)  # shape (ny, nx)
+        uw = np.maximum(X - min_x, 0.0)
+        ue = np.maximum(max_x - X, 0.0)
+        us = np.maximum(Y - min_y, 0.0)
+        un = np.maximum(max_y - Y, 0.0)
+
+        def flare(prof, u, inset):
+            f = prof - band - u * cot
+            f = np.where(np.isnan(f) | (u > inset + eps * 0.5), -np.inf, f)
+            return f
+
+        L = np.maximum.reduce([
+            flare(prof_w[:, None], uw, ix),
+            flare(prof_e[:, None], ue, ix),
+            flare(prof_s[None, :], us, iy),
+            flare(prof_n[None, :], un, iy),
+        ])
+        deep = base_z - drop
+        active = L > deep  # grid points where the underside is actually raised
+
+        # Skin: keep the underside at least `skin` below the terrain surface
+        # (only matters where terrain drops away faster than the overhang).
+        inside = ((X >= min_x) & (X <= max_x) & (Y >= min_y) & (Y <= max_y))
+        need = active & inside
+        T = np.full(X.shape, np.inf)
+        for j, i in zip(*np.nonzero(need)):
+            z = sample(xs[i], ys[j])
+            if not np.isnan(z):
+                T[j, i] = z
+        # 3x3 neighbourhood minimum
+        Tp = np.pad(T, 1, constant_values=np.inf)
+        Tmin = np.min(np.stack([Tp[dj:dj + ny, di:di + nx]
+                                for dj in range(3) for di in range(3)]), axis=0)
+        L_skin = np.where(need, np.minimum(L, Tmin - skin), L)
+        clamped = need & (L_skin < L - 1e-9)
+        L = L_skin
+        # Where the skin limit pulled the underside down (terrain dips just
+        # inside an edge), keep descending at the overhang angle further in
+        # instead of climbing back up to the flare. Otherwise the underside
+        # would copy the dip's flat floor and leave an unprintable overhang.
+        if clamped.any():
+            # Corner squares are left out: there a sweep from one edge would
+            # pull the neighbouring edge's wall down into a tall flat face.
+            mid_x = (xs > min_x + ix) & (xs < max_x - ix)
+            mid_y = (ys > min_y + iy) & (ys < max_y - iy)
+
+            def sweep(Lv, Cv, coords, inward_rows, lanes):
+                cap = np.full(Lv.shape[1], np.inf)
+                prev = None
+                for r in inward_rows:
+                    if prev is not None:
+                        cap = cap - abs(coords[r] - coords[prev]) * cot
+                    cap = np.where(Cv[r] & lanes, np.minimum(cap, Lv[r]), cap)
+                    Lv[r] = np.where(lanes, np.minimum(Lv[r], cap), Lv[r])
+                    prev = r
+            in_w = [i for i in range(nx) if min_x <= xs[i] <= min_x + ix]
+            in_e = [i for i in range(nx) if max_x - ix <= xs[i] <= max_x][::-1]
+            in_s = [j for j in range(ny) if min_y <= ys[j] <= min_y + iy]
+            in_n = [j for j in range(ny) if max_y - iy <= ys[j] <= max_y][::-1]
+            sweep(L.T, clamped.T, xs, in_w, mid_y)   # rows of L.T are x columns
+            sweep(L.T, clamped.T, xs, in_e, mid_y)
+            sweep(L, clamped, ys, in_s, mid_x)
+            sweep(L, clamped, ys, in_n, mid_x)
+            print(f"  Skin limit applied at {int(clamped.sum()):,} points "
+                  f"(terrain dips near an edge)")
+        L = np.maximum(L, deep)
+        print(f"  Envelope grid: {nx} x {ny}, {int(active.sum()):,} raised points")
+
+        # --- Build the envelope solid ----------------------------------------
+        all_objs = [dem_obj] + [o for o in overlay_objs if o is not None]
+        z_top = max(max((o.matrix_world @ Vector(c)).z for c in o.bound_box)
+                    for o in all_objs) + 5.0 * k
+
+        # Underside: fine triangles only in the band around the edges; the
+        # flat trunk floor inside is one polygon, and the top is one polygon
+        # over the outer ring. Keeps the boolean fast on 4M-vertex terrain.
+        def index_of(arr, val):
+            return int(np.argmin(np.abs(arr - val)))
+        ia = index_of(xs, min_x + ix + eps); ib = index_of(xs, max_x - ix - eps)
+        ja = index_of(ys, min_y + iy + eps); jb = index_of(ys, max_y - iy - eps)
+
+        bm = bmesh.new()
+        bot = {}
+        def bv(j, i):
+            v = bot.get((j, i))
+            if v is None:
+                v = bm.verts.new((xs[i], ys[j], L[j, i]))
+                bot[(j, i)] = v
+            return v
+        for j in range(ny - 1):
+            for i in range(nx - 1):
+                if ia <= i < ib and ja <= j < jb:
+                    continue  # inside the flat trunk floor
+                a, b, c, d = bv(j, i), bv(j, i + 1), bv(j + 1, i + 1), bv(j + 1, i)
+                bm.faces.new((a, d, c)); bm.faces.new((a, c, b))
+        # Trunk floor polygon (same winding as the triangles: facing down)
+        floor = ([bv(ja, i) for i in range(ia, ib + 1)] +
+                 [bv(j, ib) for j in range(ja + 1, jb + 1)] +
+                 [bv(jb, i) for i in range(ib - 1, ia - 1, -1)] +
+                 [bv(j, ia) for j in range(jb - 1, ja, -1)])
+        bm.faces.new(list(reversed(floor)))
+        # Outer ring, top polygon and side walls
+        ring = ([(0, i) for i in range(nx)] +
+                [(j, nx - 1) for j in range(1, ny)] +
+                [(ny - 1, i) for i in range(nx - 2, -1, -1)] +
+                [(j, 0) for j in range(ny - 2, 0, -1)])
+        top = [bm.verts.new((xs[i], ys[j], z_top)) for (j, i) in ring]
+        bm.faces.new(top)
+        for n in range(len(ring)):
+            m = (n + 1) % len(ring)
+            bm.faces.new((bv(*ring[n]), bv(*ring[m]), top[m], top[n]))
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        env_mesh = bpy.data.meshes.new("Trunk_Envelope_Mesh")
+        bm.to_mesh(env_mesh)
+        bm.free()
+        env = bpy.data.objects.new("Trunk_Envelope", env_mesh)
+        context.collection.objects.link(env)
+        print(f"  Envelope: {len(env_mesh.polygons):,} faces")
+
+        L_grid = (xs, ys, L)
+
+        def intersect(obj, label):
+            """INTERSECT obj with the envelope; restore the original on failure."""
+            backup = obj.data.copy()
+            n_before = len(obj.data.vertices)
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.select_all(action='DESELECT')
+            obj.select_set(True)
+            ok = False
+            for solver in ('EXACT', 'FLOAT'):
+                mod = obj.modifiers.new(name="Boolean_Trunk", type='BOOLEAN')
+                mod.operation = 'INTERSECT'
+                mod.object = env
+                _set_bool_solver(mod, solver)
+                try:
+                    bpy.ops.object.modifier_apply(modifier=mod.name)
+                except Exception as e:
+                    print(f"    {label}: {solver} boolean failed: {e}")
+                    if mod.name in obj.modifiers:
+                        obj.modifiers.remove(mod)
+                    continue
+                if len(obj.data.vertices) > 0:
+                    ok = True
+                    break
+                print(f"    {label}: {solver} boolean emptied the mesh, retrying")
+                old = obj.data
+                obj.data = backup.copy()
+                bpy.data.meshes.remove(old)
+            if ok:
+                bpy.data.meshes.remove(backup)
+                print(f"    {label}: {n_before:,} -> {len(obj.data.vertices):,} verts")
+            else:
+                old = obj.data
+                obj.data = backup
+                if old is not backup and old.users == 0:
+                    bpy.data.meshes.remove(old)
+                print(f"    {label}: left unchanged (boolean failed)")
+            return ok
+
+        terrain_ok = intersect(dem_obj, "Terrain")
+
+        # Overlays (buildings, roads, ...) extend below the terrain surface.
+        # Near the edges that part would now hang out under the sloped
+        # underside, so clip any overlay that dips below L.
+        if terrain_ok:
+            for obj in overlay_objs:
+                if obj is None or obj.type != 'MESH' or len(obj.data.vertices) == 0:
+                    continue
+                if self._dips_below_envelope(obj, L_grid):
+                    intersect(obj, obj.name)
+
+        bpy.data.objects.remove(env, do_unlink=True)
+        bpy.data.meshes.remove(env_mesh) if env_mesh.users == 0 else None
+
+        dem_obj = bpy.data.objects.get(dem_obj_name)
+        if terrain_ok:
+            print(f"✓ Trunk base shaped")
+        else:
+            print(f"  WARNING: trunk base could not be applied; tile keeps straight sides")
+        return terrain_ok
+
+    def _dips_below_envelope(self, obj, L_grid):
+        """True if any vertex of obj sits below the envelope underside L(x,y)."""
+        import numpy as np
+        xs, ys, L = L_grid
+        n = len(obj.data.vertices)
+        co = np.empty(n * 3)
+        obj.data.vertices.foreach_get("co", co)
+        co = co.reshape(n, 3)
+        m = np.array(obj.matrix_world)
+        co = co @ m[:3, :3].T + m[:3, 3]
+        x = np.clip(co[:, 0], xs[0], xs[-1])
+        y = np.clip(co[:, 1], ys[0], ys[-1])
+        i = np.clip(np.searchsorted(xs, x) - 1, 0, len(xs) - 2)
+        j = np.clip(np.searchsorted(ys, y) - 1, 0, len(ys) - 2)
+        tx = (x - xs[i]) / np.maximum(xs[i + 1] - xs[i], 1e-12)
+        ty = (y - ys[j]) / np.maximum(ys[j + 1] - ys[j], 1e-12)
+        # Use the higher of the cell's corners: conservative "might dip" test
+        Lc = np.maximum.reduce([L[j, i], L[j, i + 1], L[j + 1, i], L[j + 1, i + 1]])
+        return bool(np.any(co[:, 2] < Lc))
+    
     def calculate_scale(self, obj, props):
         # Scale so final dimensions are in mm (1 Blender unit = 1mm)
         current_width_m = obj.dimensions.x
@@ -7070,6 +7442,19 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "auto_cut_elevation")
         if not props.auto_cut_elevation:
             box.prop(props, "cut_elevation")
+        box.separator()
+        box.prop(props, "use_trunk_base")
+        if props.use_trunk_base:
+            box.prop(props, "trunk_edge_wall")
+            box.prop(props, "trunk_overhang_angle")
+            box.prop(props, "trunk_hole_margin")
+            inset = (props.output_width * props.mounting_hole_inset / 100.0
+                     - props.mounting_hole_diameter / 2.0 - props.trunk_hole_margin)
+            box.label(text=f"Trunk inset ~{inset:.1f} mm from each edge", icon='INFO')
+            if inset < 1.0:
+                box.label(text="Holes too close to edge for a trunk", icon='ERROR')
+            if props.add_alignment_cutouts:
+                box.label(text="Bowtie cutouts are skipped with this on", icon='ERROR')
         
         # Text
         box = layout.box()
@@ -7636,7 +8021,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.1")
+    print("DEM to 3D Print STL v9.2")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
