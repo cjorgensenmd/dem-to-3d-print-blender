@@ -38,7 +38,7 @@ How it identifies tiles
 -----------------------
 The script looks for files matching <prefix>_<part>.stl where <part> is one
 of: terrain, buildings, roads, trails, runways, taxiways, fence, water,
-road_labels. Everything before that final _<part> suffix is treated as the
+road_labels, label. Everything before that final _<part> suffix is treated as the
 tile ID. So "dem_LD32251344_roads.stl" -> tile "dem_LD32251344", part "roads".
 Any STL files that don't match this pattern are skipped with a warning.
 """
@@ -68,6 +68,7 @@ PART_SUFFIXES = (
     "fence",
     "water",
     "road_labels",
+    "label",        # filename label inlay (add-on v9.3+)
 )
 
 # Compile once. Captures (tile_id, part_name).
