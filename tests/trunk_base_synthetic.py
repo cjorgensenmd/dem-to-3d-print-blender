@@ -1,8 +1,8 @@
-import sys, types, math, time, importlib.util
+import sys, os, types, math, time, importlib.util
 import bpy, bmesh, numpy as np
 from mathutils import Vector
 
-spec = importlib.util.spec_from_file_location("dem", "" + __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "dem_to_3d_print.py") + "")
+spec = importlib.util.spec_from_file_location("dem", __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "dem_to_3d_print.py"))
 dem = importlib.util.module_from_spec(spec); spec.loader.exec_module(dem)
 dem.register()
 
@@ -14,7 +14,10 @@ props = scene.dem_print_props
 props.output_width = 200.0
 props.mounting_hole_inset = 10.0
 props.mounting_hole_diameter = 3.0
-props.cutout_depth = 6.0
+props.mounting_hole_depth = 10.0
+props.trunk_hollow = "AUTO"
+props.label_mode = "SIDE"
+BASE_MM = float(os.environ.get("BASE_MM","3"))
 props.use_trunk_base = True
 props.trunk_edge_wall = 2.5
 props.trunk_overhang_angle = 45.0
@@ -41,14 +44,17 @@ bpy.context.view_layer.objects.active = obj
 
 S = types.SimpleNamespace(_unit_label="ft", _unit_scale=3.28)
 OP = dem.DEMPRINT_OT_Process
-for name in ("extrude_base","cut_flat_bottom","add_mounting_holes","shape_trunk_base","_dips_below_envelope"):
+for name in ("extrude_base","cut_flat_bottom","add_mounting_holes","shape_trunk_base","_dips_below_envelope","_boolean_apply","_make_inlay_label","calculate_cut_elevation"):
     setattr(S, name, types.MethodType(getattr(OP, name), S))
 
 S.extrude_base(obj, 7000)
 zmin = min(v.co.z for v in obj.data.vertices[: (N+1)**2])
 # constant manual cut ~ 8 mm (at print scale) below lowest point: 8mm * 12.5 ft/mm
 k = W/200.0
-t_c=time.time(); S.cut_flat_bottom(obj, 5900.0); print(f"flat cut {time.time()-t_c:.1f}s")
+props.base_below_lowest = BASE_MM
+cut = S.calculate_cut_elevation(obj, props) if False else zmin - BASE_MM*k
+print("cut", cut)
+t_c=time.time(); S.cut_flat_bottom(obj, cut); print(f"flat cut {time.time()-t_c:.1f}s")
 print("after cut verts", len(obj.data.vertices), "dims", tuple(round(d,1) for d in obj.dimensions))
 
 # road overlay: a ribbon crossing the east edge, 20 ft below to 3 ft above terrain
@@ -77,12 +83,13 @@ road = bpy.data.objects.new("Roads", rme); scene.collection.objects.link(road)
 
 S.add_mounting_holes(bpy.context, obj, props)
 t0=time.time()
-ok = S.shape_trunk_base(bpy.context, obj, [road, None], props)
+t1=time.time(); ok, label = S.shape_trunk_base(bpy.context, obj, [road, None], props, label_text="32251344")
 print("trunk ok", ok, f"{time.time()-t0:.1f}s")
 
 # scale to mm like the addon
 s = 200.0 / obj.dimensions.x
-for o in (obj, road):
+objs=[obj, road] + ([label] if label else [])
+for o in objs:
     o.scale = (s,s,s)
     bpy.context.view_layer.objects.active = o
     bpy.ops.object.select_all(action='DESELECT'); o.select_set(True)
@@ -100,3 +107,7 @@ bpy.ops.object.select_all(action='DESELECT'); obj.select_set(True)
 bpy.ops.wm.stl_export(filepath="tile_terrain.stl", export_selected_objects=True)
 bpy.ops.object.select_all(action='DESELECT'); road.select_set(True)
 bpy.ops.wm.stl_export(filepath="tile_roads.stl", export_selected_objects=True)
+if label:
+    print("label verts", len(label.data.vertices), "non-manifold:", nonmanifold(label), "dims", tuple(round(d,2) for d in label.dimensions))
+    bpy.ops.object.select_all(action='DESELECT'); label.select_set(True)
+    bpy.ops.wm.stl_export(filepath="tile_label.stl", export_selected_objects=True)

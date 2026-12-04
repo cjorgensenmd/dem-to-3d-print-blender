@@ -2,7 +2,14 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.2 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.3 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.3): Trunk has rounded corners centred on the screw holes and walls
+  that taper outward (10 deg) up to the sloped underside. Optional open-bottom
+  hollow cells with pointed roofs, sized per tile, only where they fit.
+  Screw holes default to 10 mm, limited per hole by the terrain above.
+  Auto cut uses one shared elevation across a batch (tops line up), a set
+  distance below the lowest point. Filename digits become a flush,
+  separate-color label in the south face (_label.stl).
 - NEW (9.2): Tapered trunk base. Short vertical wall at the tile edge, sloped
   underside, narrower base enclosing the mounting holes. Overlays that dip
   below the new underside are clipped to match.
@@ -37,7 +44,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 2, 0),
+    "version": (9, 3, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -452,8 +459,34 @@ class DEMPrintProperties(PropertyGroup):
     
     auto_cut_elevation: BoolProperty(
         name="Auto Calculate Cut",
-        description="Automatically find lowest point",
+        description="Cut the flat bottom a set distance below the lowest terrain point "
+                    "(across the whole batch when Shared Batch Cut is on)",
         default=True
+    )
+    
+    base_below_lowest: FloatProperty(
+        name="Base Below Lowest Point (mm)",
+        description="With Auto Calculate Cut: how far below the lowest terrain point the "
+                    "flat bottom sits, at final print size",
+        default=3.0,
+        min=0.5,
+        max=50.0
+    )
+    
+    batch_shared_cut: BoolProperty(
+        name="Shared Batch Cut",
+        description="Batch only: scan every tile first and cut all of them at one elevation "
+                    "below the lowest point of any tile, so tile tops line up on a flat board",
+        default=True
+    )
+    
+    batch_scan_levels: IntProperty(
+        name="Scan Detail",
+        description="Subdivision level used when scanning tiles for the shared cut "
+                    "(9 = 512 x 512 samples per tile)",
+        default=9,
+        min=6,
+        max=11
     )
     
     cut_elevation: FloatProperty(
@@ -481,8 +514,36 @@ class DEMPrintProperties(PropertyGroup):
     
     deboss_filename: BoolProperty(
         name="Deboss Filename",
-        description="Cut the filename into the bottom of the model",
-        default=True
+        description="(Replaced by Label in v9.3; kept so older .blend files load)",
+        default=False
+    )
+    
+    label_mode: EnumProperty(
+        name="Label",
+        description="How to mark each tile with the numbers from its filename",
+        items=[
+            ('SIDE', "Inlay on Side", "Separate-color part set flush into the south face "
+                     "(the trunk face with a trunk base). Exported as _label.stl"),
+            ('BOTTOM', "Deboss Bottom", "Cut the full filename into the bottom (pre-9.3 behavior)"),
+            ('NONE', "None", "No label"),
+        ],
+        default='SIDE'
+    )
+    
+    label_height: FloatProperty(
+        name="Label Height (mm)",
+        description="Height of the digits; reduced automatically to fit the face",
+        default=6.0,
+        min=2.5,
+        max=20.0
+    )
+    
+    label_depth: FloatProperty(
+        name="Label Depth (mm)",
+        description="How deep the label part sits into the face",
+        default=0.6,
+        min=0.2,
+        max=2.0
     )
     
     # Water body shapefile support
@@ -577,6 +638,15 @@ class DEMPrintProperties(PropertyGroup):
         max=25.0
     )
     
+    mounting_hole_depth: FloatProperty(
+        name="Hole Depth (mm)",
+        description="Screw hole depth from the bottom. Each hole is made shallower if needed "
+                    "to leave at least 2 mm of material under the terrain surface above it",
+        default=10.0,
+        min=1.0,
+        max=50.0
+    )
+    
     # Tapered "trunk" base (v9.2)
     use_trunk_base: BoolProperty(
         name="Tapered Trunk Base",
@@ -584,7 +654,7 @@ class DEMPrintProperties(PropertyGroup):
                     "then slopes the underside inward to a narrower base (the trunk) that "
                     "encloses the mounting holes. Stops tall side walls from bowing and "
                     "keeps neighboring tiles from touching below the top band",
-        default=False
+        default=True
     )
     
     trunk_edge_wall: FloatProperty(
@@ -604,6 +674,54 @@ class DEMPrintProperties(PropertyGroup):
         default=45.0,
         min=20.0,
         max=60.0
+    )
+    
+    trunk_taper_angle: FloatProperty(
+        name="Trunk Taper (deg)",
+        description="The trunk walls lean outward by this angle going up, until they meet "
+                    "the sloped underside. 0 = vertical walls",
+        default=10.0,
+        min=0.0,
+        max=30.0
+    )
+    
+    trunk_hollow: EnumProperty(
+        name="Trunk Fill",
+        description="Whether to hollow the trunk into open-bottom cells",
+        items=[
+            ('AUTO', "Hollow Where It Fits", "Split the trunk into open-bottom cells with pointed "
+                     "roofs. Cells are only hollowed where the tile is tall enough; the cell "
+                     "size is picked per tile. Shallow tiles stay solid"),
+            ('SOLID', "Solid", "Leave the trunk solid (the slicer's infill fills it)"),
+        ],
+        default='AUTO'
+    )
+    
+    trunk_wall: FloatProperty(
+        name="Trunk Wall (mm)",
+        description="Thickness of the trunk's outer wall around hollow cells (at the bed; "
+                    "it thickens going up because of the taper)",
+        default=3.0,
+        min=1.2,
+        max=10.0
+    )
+    
+    cell_rib: FloatProperty(
+        name="Rib Thickness (mm)",
+        description="Thickness of the ribs between hollow cells",
+        default=1.6,
+        min=0.8,
+        max=6.0
+    )
+    
+    cell_roof_angle: FloatProperty(
+        name="Cell Roof Angle (deg)",
+        description="Slope of each cell's pointed roof, measured from vertical. Larger values "
+                    "give flatter roofs that fit shallower tiles but need a printer that "
+                    "handles the overhang",
+        default=60.0,
+        min=30.0,
+        max=70.0
     )
     
     trunk_hole_margin: FloatProperty(
@@ -1037,7 +1155,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.2")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.3")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -1264,7 +1382,14 @@ class DEMPRINT_OT_Process(Operator):
                     print("  Boundary clip enabled but no valid shapefile specified — skipping")
             
             # Step 9: Add text
-            if props.deboss_filename:
+            label_obj = None
+            label_text = None
+            if props.label_mode == 'SIDE':
+                import re as _re
+                _base = os.path.splitext(os.path.basename(props.dem_file))[0]
+                _runs = _re.findall(r"\d+", _base)
+                label_text = max(_runs, key=len) if _runs else _base
+            if props.label_mode == 'BOTTOM':
                 self.report({'INFO'}, "Step 9/12: Adding debossed text...")
                 filename = os.path.splitext(os.path.basename(props.dem_file))[0]
                 dem_obj = bpy.data.objects.get(dem_obj_name)
@@ -1341,14 +1466,20 @@ class DEMPRINT_OT_Process(Operator):
             if props.use_trunk_base:
                 self.report({'INFO'}, "Shaping tapered trunk base...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
-                self.shape_trunk_base(context, dem_obj,
-                                      [building_obj, road_obj, trail_obj, runway_obj,
-                                       taxiway_obj, fence_obj, labels_obj, water_obj],
-                                      props)
+                _ok, label_obj = self.shape_trunk_base(
+                    context, dem_obj,
+                    [building_obj, road_obj, trail_obj, runway_obj,
+                     taxiway_obj, fence_obj, labels_obj, water_obj],
+                    props, label_text=label_text)
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 if dem_obj is None or len(dem_obj.data.vertices) == 0:
                     self.report({'ERROR'}, "Trunk base destroyed the terrain mesh!")
                     return {'CANCELLED'}
+            
+            # Side label on a plain box tile (no trunk): inlay in the south wall
+            if label_text and not props.use_trunk_base:
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                label_obj = self.add_box_side_label(context, dem_obj, label_text, props)
             
             # Step 11: Scale to print size
             self.report({'INFO'}, "Step 11/12: Scaling to print size...")
@@ -1405,6 +1536,13 @@ class DEMPRINT_OT_Process(Operator):
                 bpy.ops.object.transform_apply(scale=True)
                 print(f"  Road labels scaled to match terrain")
             
+            if label_obj:
+                label_obj.scale = scale
+                bpy.context.view_layer.objects.active = label_obj
+                bpy.ops.object.select_all(action='DESELECT')
+                label_obj.select_set(True)
+                bpy.ops.object.transform_apply(scale=True)
+            
             # Scale water bodies too if they exist
             if water_obj:
                 water_obj.scale = scale
@@ -1425,6 +1563,7 @@ class DEMPRINT_OT_Process(Operator):
             mat_runways = self.create_material("Runways_Gray", (0.2, 0.2, 0.2))    # Dark gray
             mat_taxiways = self.create_material("Taxiways_LtGray", (0.4, 0.4, 0.4)) # Medium gray
             mat_fence = self.create_material("Fence_Silver", (0.6, 0.6, 0.65))      # Silver/chain-link color
+            mat_label = self.create_material("Label_White", (0.95, 0.95, 0.95))
             
             dem_obj = bpy.data.objects.get(dem_obj_name)
             self.assign_material(dem_obj, mat_terrain)
@@ -1445,6 +1584,8 @@ class DEMPRINT_OT_Process(Operator):
                 self.assign_material(taxiway_obj, mat_taxiways)
             if fence_obj:
                 self.assign_material(fence_obj, mat_fence)
+            if label_obj:
+                self.assign_material(label_obj, mat_label)
             
             # Step 12: Export
             self.report({'INFO'}, "Step 12/12: Exporting STL...")
@@ -1488,6 +1629,10 @@ class DEMPRINT_OT_Process(Operator):
                 if fence_obj:
                     fence_files = self.separate_and_export_stl(context, fence_obj, props, "_fence")
                     print(f"  Border fence exported: {len(fence_files)} file(s)")
+                
+                if label_obj:
+                    label_files = self.separate_and_export_stl(context, label_obj, props, "_label")
+                    print(f"  Label exported: {len(label_files)} file(s)")
             else:
                 output_file = self.export_stl(dem_obj, props, "_terrain")
                 
@@ -1530,6 +1675,10 @@ class DEMPRINT_OT_Process(Operator):
                 if fence_obj:
                     fence_output = self.export_stl(fence_obj, props, "_fence")
                     print(f"  Border fence exported: {os.path.basename(fence_output)}")
+                
+                if label_obj:
+                    label_output = self.export_stl(label_obj, props, "_label")
+                    print(f"  Label exported: {os.path.basename(label_output)}")
             
             elapsed_time = time.time() - start_time
             
@@ -1717,10 +1866,24 @@ class DEMPRINT_OT_Process(Operator):
         The "1 unit" safety margin in auto-mode stays in DEM units (~0.3m on ftUS
         DEMs — sufficient margin without creating visible artifacts).
         """
-        if props.auto_cut_elevation:
-            min_z = min((obj.matrix_world @ v.co).z for v in obj.data.vertices)
-            return min_z - 1.0
-        return props.cut_elevation
+        min_z = min((obj.matrix_world @ v.co).z for v in obj.data.vertices)
+        if not props.auto_cut_elevation:
+            return props.cut_elevation
+        k = obj.dimensions.x / props.output_width   # DEM units per final mm
+        margin = props.base_below_lowest * k
+        shared = bpy.context.scene.get("dem_batch_cut_elevation")
+        if shared is not None:
+            cut = float(shared)
+            print(f"  Using shared batch cut: {cut:.2f} {self._unit_label}")
+            if min_z <= cut:
+                print(f"  WARNING: this tile's lowest point ({min_z:.2f}) is at or below the "
+                      f"shared cut. The scan missed it; raise Scan Detail and re-run. "
+                      f"The low spot will be cut open.")
+            elif min_z - cut < 0.5 * margin:
+                print(f"  NOTE: base under this tile's lowest point is only "
+                      f"{(min_z - cut)/k:.1f} mm (scan missed a low spot)")
+            return cut
+        return min_z - margin
     
     def cut_flat_bottom(self, obj, cut_elevation):
         """Boolean cut for flat bottom
@@ -6612,8 +6775,28 @@ class DEMPRINT_OT_Process(Operator):
         diameter_m = (props.mounting_hole_diameter / 1000) / future_scale
         radius_m = diameter_m / 2
         
-        # Use same depth as alignment cutouts
-        depth_m = (props.cutout_depth / 1000) / future_scale
+        depth_m = (props.mounting_hole_depth / 1000) / future_scale
+        k_mm = (1.0 / 1000) / future_scale          # DEM units per final mm
+        cover = 2.0 * k_mm                          # keep under the terrain surface
+        
+        # Terrain height over each hole, to keep the hole from breaking through
+        from mathutils.bvhtree import BVHTree
+        _dg = context.evaluated_depsgraph_get()
+        _bvh = BVHTree.FromObject(dem_obj, _dg)
+        _mw = dem_obj.matrix_world
+        _inv = _mw.inverted()
+        _dir = (_inv.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        _top = max(v.z for v in bbox) + 10.0
+        def _terrain_min_near(px, py, r):
+            vals = []
+            for a in range(12):
+                for rr in (0.0, r):
+                    sx = px + rr * math.cos(a * math.pi / 6)
+                    sy = py + rr * math.sin(a * math.pi / 6)
+                    hit = _bvh.ray_cast(_inv @ Vector((sx, sy, _top)), _dir)[0]
+                    if hit is not None:
+                        vals.append((_mw @ hit).z)
+            return min(vals) if vals else None
         
         # Extension below surface to ensure clean cut
         extension_m = 1.0
@@ -6627,12 +6810,11 @@ class DEMPRINT_OT_Process(Operator):
         inset_y = height * inset_pct
         
         print(f"  Hole diameter: {diameter_m:.3f}m ({props.mounting_hole_diameter:.1f}mm final)")
-        print(f"  Hole depth: {depth_m:.3f}m ({props.cutout_depth:.1f}mm final)")
+        print(f"  Hole depth: {props.mounting_hole_depth:.1f}mm final (limited per hole by terrain)")
         print(f"  Corner inset: {inset_pct*100:.0f}%")
         
-        # Z coordinates for cylinders
+        # Z coordinates for cylinders (z_top is set per hole below)
         z_bottom = min_z - extension_m
-        z_top = min_z + depth_m
         
         # 4 corner positions
         hole_positions = [
@@ -6651,6 +6833,16 @@ class DEMPRINT_OT_Process(Operator):
         vert_offset = 0
         
         for cx, cy, name in hole_positions:
+            t_min = _terrain_min_near(cx, cy, radius_m + k_mm)
+            this_depth = depth_m
+            if t_min is not None:
+                this_depth = min(depth_m, t_min - min_z - cover)
+            if this_depth < 1.0 * k_mm:
+                print(f"    {name} corner: skipped (terrain too low above it)")
+                continue
+            if this_depth < depth_m - 1e-9:
+                print(f"    {name} corner: depth limited to {this_depth / k_mm:.1f}mm by terrain")
+            z_top = min_z + this_depth
             # Create circle vertices at bottom and top
             bottom_verts = []
             top_verts = []
@@ -6746,31 +6938,33 @@ class DEMPRINT_OT_Process(Operator):
         bpy.data.objects.remove(holes_obj, do_unlink=True)
         print(f"✓ Mounting holes added (4 corners)")
     
-    def shape_trunk_base(self, context, dem_obj, overlay_objs, props):
-        """Undercut the tile sides into a tapered "trunk" base.
+    def shape_trunk_base(self, context, dem_obj, overlay_objs, props, label_text=None):
+        """Shape the tile underside: thin top band, sloped underside, tapered
+        rounded trunk, and (optionally) open-bottom hollow cells.
 
-        A plain tile is a box: terrain on top, four vertical walls, flat bottom.
-        Tall thin walls over sparse infill cool unevenly and bow in or out, so
-        neighboring tiles stop meeting cleanly at the top surface.
+        Layout, from the top edge down:
+          - Edge band: props.trunk_edge_wall of vertical wall below the
+            terrain surface at every tile edge.
+          - Flare: below the band the underside slopes inward at
+            props.trunk_overhang_angle from vertical.
+          - Trunk: a rounded rectangle on the bed whose corner arcs are centred
+            on the mounting holes (radius = hole radius + props.trunk_hole_margin).
+            Its walls lean outward by props.trunk_taper_angle going up, until
+            they meet the flare.
+          - Cells (props.trunk_hollow == 'AUTO'): the trunk interior, inside a
+            wall of props.trunk_wall, is split by ribs of props.cell_rib into
+            open-bottom cells. Each cell has a pointed roof sloping at
+            props.cell_roof_angle from vertical, so it prints without support.
+            A cell is hollowed only if its roof fits under the terrain with
+            room to spare; the cell size is chosen per tile to remove the most
+            volume. Bosses around the screw holes stay solid.
 
-        This step keeps only a short vertical wall (props.trunk_edge_wall) just
-        below the terrain surface at each tile edge. Below that the underside
-        slopes inward at props.trunk_overhang_angle (from vertical) until it
-        reaches the trunk: a vertical-walled block whose footprint encloses the
-        four mounting holes with props.trunk_hole_margin of material outside
-        each hole. Tiles then touch only along the thin top band.
+        Everything is one height field L(x,y): material is kept where
+        z >= L(x,y). An "envelope" solid with that underside is intersected
+        with the terrain and with every overlay that dips below it.
 
-        How: build an "envelope" solid whose underside is a height field L(x,y)
-        and whose top is above everything, then INTERSECT the terrain (and every
-        overlay object) with it. L(x,y) is:
-          - (terrain height at the nearest edge point) - edge wall - u*cot(angle)
-            for points within the trunk inset of an edge, where u is the
-            distance in from that edge (max of the edges at corners);
-          - below the flat base everywhere inside the trunk;
-          - never closer than a minimum skin to the terrain surface above it.
-
-        All distances are in DEM units, converted from final-print mm with the
-        same width ratio used by scale_object().
+        Returns (ok, label_obj). label_obj is the separate-colour filename
+        label (or None).
         """
         import numpy as np
         from mathutils.bvhtree import BVHTree
@@ -6784,50 +6978,50 @@ class DEMPRINT_OT_Process(Operator):
         top_z = max(v.z for v in bbox)
         width = max_x - min_x
         height = max_y - min_y
+        cx = (min_x + max_x) / 2.0
+        cy = (min_y + max_y) / 2.0
 
-        # DEM units per final-print millimetre
-        k = width / props.output_width
+        k = width / props.output_width          # DEM units per final mm
 
         band = props.trunk_edge_wall * k
-        cot = 1.0 / math.tan(math.radians(props.trunk_overhang_angle))
+        cot_f = 1.0 / math.tan(math.radians(props.trunk_overhang_angle))
+        cot_r = 1.0 / math.tan(math.radians(props.cell_roof_angle))
+        taper = props.trunk_taper_angle
+        cot_t = (1.0 / math.tan(math.radians(taper))) if taper > 0.1 else None
+        tan_t = math.tan(math.radians(taper)) if taper > 0.1 else 0.0
         hole_r = (props.mounting_hole_diameter / 2.0) * k
-        margin = props.trunk_hole_margin * k
         pct = props.mounting_hole_inset / 100.0
-        ix = width * pct - hole_r - margin    # trunk inset from W/E edges
-        iy = height * pct - hole_r - margin   # trunk inset from S/N edges
+        hx = width * pct                         # hole centre inset (W/E)
+        hy = height * pct                        # hole centre inset (S/N)
+        R0 = hole_r + props.trunk_hole_margin * k  # trunk corner radius
+        ix = hx - R0                             # trunk inset at the bed
+        iy = hy - R0
+        t_wall = props.trunk_wall * k
+        rib = props.cell_rib * k
+        boss_r = hole_r + 2.5 * k                # solid boss around each hole
 
-        step = 0.5 * k      # envelope grid spacing (0.5 mm at print scale)
-        eps = 0.02 * k      # width of the near-vertical step at the trunk wall
-        skin = 1.2 * k      # minimum material between underside and terrain top
-        drop = 1.0 * k      # envelope floor sits this far below the flat base
-        out = 2.0 * k       # envelope extends this far past the tile edges
-        tiny = 0.01 * k     # edge samples are taken this far inside the tile
+        step = 0.5 * k
+        eps = 0.02 * k
+        skin = 1.2 * k        # min material between flare underside and terrain
+        roof_skin = 1.6 * k   # min material between a cell roof and terrain
+        min_cav = 5.0 * k     # a cell needs this much straight wall to be hollowed
+        drop = 1.0 * k
+        out = 2.0 * k
+        tiny = 0.01 * k
 
-        print(f"  Tile: {width/k:.1f} x {height/k:.1f} mm, "
-              f"edge wall {props.trunk_edge_wall:.1f} mm, "
-              f"overhang {props.trunk_overhang_angle:.0f} deg")
-        print(f"  Trunk inset: {ix/k:.1f} mm (W/E), {iy/k:.1f} mm (S/N) "
-              f"-> trunk footprint {(width-2*ix)/k:.1f} x {(height-2*iy)/k:.1f} mm")
-
+        print(f"  Tile: {width/k:.1f} x {height/k:.1f} mm; edge wall "
+              f"{props.trunk_edge_wall:.1f} mm; flare {props.trunk_overhang_angle:.0f} deg; "
+              f"trunk taper {taper:.0f} deg")
+        print(f"  Trunk at the bed: {(width-2*ix)/k:.1f} x {(height-2*iy)/k:.1f} mm, "
+              f"corner radius {R0/k:.1f} mm (centred on the holes)")
         if ix < 1.0 * k or iy < 1.0 * k:
-            print("  WARNING: trunk inset is under 1 mm (holes too close to the "
-                  "edge or Wall Past Holes too large). Skipping trunk base.")
-            return False
+            print("  WARNING: trunk inset under 1 mm (holes too close to the edge "
+                  "or Wall Past Holes too large). Skipping trunk base.")
+            return False, None
 
-        # --- Grid coordinates: uniform spacing plus exact break lines ----------
-        def axis(lo, hi, inset):
-            special = [lo, hi, lo + inset, lo + inset + eps,
-                       hi - inset - eps, hi - inset]
-            uni = np.arange(lo - out, hi + out + step * 0.5, step)
-            keep = [u for u in uni
-                    if min(abs(u - s) for s in special) > eps * 1.5]
-            return np.array(sorted(keep + special))
-
-        xs = axis(min_x, max_x, ix)
-        ys = axis(min_y, max_y, iy)
-        nx, ny = len(xs), len(ys)
-
-        # --- Terrain sampling (top surface, first hit from above) -------------
+        # ---------------------------------------------------------------
+        # Terrain sampling
+        # ---------------------------------------------------------------
         depsgraph = context.evaluated_depsgraph_get()
         bvh = BVHTree.FromObject(dem_obj, depsgraph)
         inv = mw.inverted()
@@ -6838,71 +7032,166 @@ class DEMPRINT_OT_Process(Operator):
             x = min(max(x, min_x + tiny), max_x - tiny)
             y = min(max(y, min_y + tiny), max_y - tiny)
             hit, _n, _i, _d = bvh.ray_cast(inv @ Vector((x, y, ray_z)), ray_dir)
-            if hit is None:
-                return np.nan
-            return (mw @ hit).z
+            return np.nan if hit is None else (mw @ hit).z
+
+        # Coarse uniform grid for all terrain samples and decisions
+        xs0 = np.arange(min_x - out, max_x + out + step * 0.5, step)
+        ys0 = np.arange(min_y - out, max_y + out + step * 0.5, step)
+        T0 = np.empty((len(ys0), len(xs0)))
+        for j, y in enumerate(ys0):
+            for i, x in enumerate(xs0):
+                T0[j, i] = sample(x, y)
+        print(f"  Sampled terrain on {len(xs0)} x {len(ys0)} grid")
 
         def edge_profile(coords, fixed_is_x, fixed):
-            # Lowest terrain height within +/- half a grid step of each sample,
-            # so the edge wall is never shorter than requested between samples.
             prof = np.empty(len(coords))
             for i, c in enumerate(coords):
-                vals = []
-                for d in (-0.5 * step, 0.0, 0.5 * step):
-                    z = sample(fixed, c + d) if fixed_is_x else sample(c + d, fixed)
-                    if not np.isnan(z):
-                        vals.append(z)
+                vals = [sample(fixed, c + d) if fixed_is_x else sample(c + d, fixed)
+                        for d in (-0.5 * step, 0.0, 0.5 * step)]
+                vals = [v for v in vals if not np.isnan(v)]
                 prof[i] = min(vals) if vals else np.nan
             return prof
 
-        prof_w = edge_profile(ys, True, min_x)
-        prof_e = edge_profile(ys, True, max_x)
-        prof_s = edge_profile(xs, False, min_y)
-        prof_n = edge_profile(xs, False, max_y)
+        prof_w0 = edge_profile(ys0, True, min_x)
+        prof_e0 = edge_profile(ys0, True, max_x)
+        prof_s0 = edge_profile(xs0, False, min_y)
+        prof_n0 = edge_profile(xs0, False, max_y)
 
-        X, Y = np.meshgrid(xs, ys)  # shape (ny, nx)
-        uw = np.maximum(X - min_x, 0.0)
-        ue = np.maximum(max_x - X, 0.0)
-        us = np.maximum(Y - min_y, 0.0)
-        un = np.maximum(max_y - Y, 0.0)
+        # ---------------------------------------------------------------
+        # Footprints (signed distance, negative inside)
+        # ---------------------------------------------------------------
+        def sdf_rrect(X, Y, half_x, half_y, r):
+            r = max(r, 1e-9)
+            qx = np.abs(X - cx) - (half_x - r)
+            qy = np.abs(Y - cy) - (half_y - r)
+            outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+            inside = np.minimum(np.maximum(qx, qy), 0.0)
+            return outside + inside - r
 
-        def flare(prof, u, inset):
-            f = prof - band - u * cot
-            f = np.where(np.isnan(f) | (u > inset + eps * 0.5), -np.inf, f)
-            return f
+        bhx, bhy = width / 2.0 - ix, height / 2.0 - iy          # trunk at bed
+        ihx, ihy = bhx - t_wall, bhy - t_wall                   # cell region
+        ir = max(R0 - t_wall, 0.0)
+        holes = [(min_x + hx, min_y + hy), (max_x - hx, min_y + hy),
+                 (min_x + hx, max_y - hy), (max_x - hx, max_y - hy)]
 
-        L = np.maximum.reduce([
-            flare(prof_w[:, None], uw, ix),
-            flare(prof_e[:, None], ue, ix),
-            flare(prof_s[None, :], us, iy),
-            flare(prof_n[None, :], un, iy),
-        ])
+        def cell_layout(target):
+            """Cells along one axis: list of (lo, hi) for a target size."""
+            def axis(c, half):
+                span = 2.0 * half
+                n = max(1, int(round((span + rib) / (target + rib))))
+                w = (span - (n - 1) * rib) / n
+                lo = c - half
+                return [(lo + a * (w + rib), lo + a * (w + rib) + w) for a in range(n)]
+            return axis(cx, ihx), axis(cy, ihy)
+
+        def cell_roofs(X, Y, T, cells_x, cells_y):
+            """Per-point roof height C (or -inf) for a cell layout."""
+            U = T - roof_skin
+            U = np.where(np.isnan(U), -np.inf, U)
+            d_in = -sdf_rrect(X, Y, ihx, ihy, ir)
+            d_boss = np.min(np.stack([np.hypot(X - hxx, Y - hyy) - boss_r
+                                      for hxx, hyy in holes]), axis=0)
+            C = np.full(X.shape, -np.inf)
+            n_hollow = 0
+            for (x0, x1) in cells_x:
+                for (y0, y1) in cells_y:
+                    d = np.minimum.reduce([X - x0, x1 - X, Y - y0, y1 - Y, d_in, d_boss])
+                    m = d > 0
+                    if not m.any():
+                        continue
+                    z0 = np.min(U[m] - d[m] * cot_r)
+                    if z0 - base_z < min_cav:
+                        continue
+                    C[m] = z0 + d[m] * cot_r
+                    n_hollow += 1
+            return C, n_hollow
+
+        best = None
+        if props.trunk_hollow == 'AUTO' and ihx > 5 * k and ihy > 5 * k:
+            X0, Y0 = np.meshgrid(xs0, ys0)
+            T0i = np.where(np.isnan(T0), np.nan, T0)
+            for target_mm in (15, 20, 25, 30, 40, 50, 60, 80, 120, 200):
+                cxs, cys = cell_layout(target_mm * k)
+                C, nh = cell_roofs(X0, Y0, T0i, cxs, cys)
+                vol = float(np.sum(np.maximum(C - base_z, 0.0))) * step * step / k ** 3
+                if best is None or vol > best[0]:
+                    best = (vol, target_mm, cxs, cys, nh)
+            if best and best[0] >= 2000.0:   # mm^3; below this it isn't worth it
+                print(f"  Hollow cells: {len(best[2])} x {len(best[3])} grid "
+                      f"(~{best[1]} mm cells), {best[4]} hollowed, "
+                      f"~{best[0]/1000:.0f} cm3 removed")
+            else:
+                print("  Hollow cells: tile too shallow for any to fit; trunk stays solid")
+                best = None
+        cells_x, cells_y = (best[2], best[3]) if best else ([], [])
+
+        # ---------------------------------------------------------------
+        # Final grid: coarse grid plus exact break lines
+        # ---------------------------------------------------------------
+        def axis_lines(lo, hi, inset, cells):
+            special = [lo, hi, lo + inset, hi - inset]
+            for (a, b) in cells:
+                special += [a, a + eps, b - eps, b]
+            uni = np.arange(lo - out, hi + out + step * 0.5, step)
+            sp = np.array(sorted(set(special)))
+            keep = [u for u in uni if np.min(np.abs(sp - u)) > eps * 1.5]
+            return np.array(sorted(keep + list(sp)))
+
+        xs = axis_lines(min_x, max_x, ix, cells_x)
+        ys = axis_lines(min_y, max_y, iy, cells_y)
+        nx, ny = len(xs), len(ys)
+
+        # Terrain at the final grid: bilinear from the coarse samples
+        def interp2(xq, yq):
+            T0f = np.where(np.isnan(T0), np.inf, T0)
+            i = np.clip(np.searchsorted(xs0, xq) - 1, 0, len(xs0) - 2)
+            j = np.clip(np.searchsorted(ys0, yq) - 1, 0, len(ys0) - 2)
+            tx = np.clip((xq - xs0[i]) / step, 0, 1)
+            ty = np.clip((yq - ys0[j]) / step, 0, 1)
+            J, I = np.meshgrid(j, i, indexing='ij')
+            TY, TX = np.meshgrid(ty, tx, indexing='ij')
+            return ((T0f[J, I] * (1 - TX) + T0f[J, I + 1] * TX) * (1 - TY) +
+                    (T0f[J + 1, I] * (1 - TX) + T0f[J + 1, I + 1] * TX) * TY)
+        T = interp2(xs, ys)
+
+        def prof_at(coords, coords0, prof0):
+            p = np.where(np.isnan(prof0), -1e18, prof0)
+            v = np.interp(coords, coords0, p)
+            return np.where(v < -1e17, np.nan, v)
+        prof_w = prof_at(ys, ys0, prof_w0); prof_e = prof_at(ys, ys0, prof_e0)
+        prof_s = prof_at(xs, xs0, prof_s0); prof_n = prof_at(xs, xs0, prof_n0)
+
+        X, Y = np.meshgrid(xs, ys)
+        uw = np.maximum(X - min_x, 0.0); ue = np.maximum(max_x - X, 0.0)
+        us = np.maximum(Y - min_y, 0.0); un = np.maximum(max_y - Y, 0.0)
+
+        def flare(prof, u):
+            f = prof - band - u * cot_f
+            return np.where(np.isnan(f), -np.inf, f)
+        L_flare = np.maximum.reduce([flare(prof_w[:, None], uw), flare(prof_e[:, None], ue),
+                                     flare(prof_s[None, :], us), flare(prof_n[None, :], un)])
+        sdf_base = sdf_rrect(X, Y, bhx, bhy, R0)
         deep = base_z - drop
-        active = L > deep  # grid points where the underside is actually raised
+        # The trunk wall continues below the bed (down to `deep`) rather than
+        # stopping exactly at it: a surface lying in the same plane as the
+        # tile's flat bottom makes the EXACT boolean blow up.
+        if cot_t is None:
+            Z_taper = np.where(sdf_base > 0, np.inf, deep)
+        else:
+            Z_taper = np.maximum(base_z + sdf_base * cot_t, deep)
+        L = np.minimum(L_flare, Z_taper)
+        active = L > deep
 
-        # Skin: keep the underside at least `skin` below the terrain surface
-        # (only matters where terrain drops away faster than the overhang).
-        inside = ((X >= min_x) & (X <= max_x) & (Y >= min_y) & (Y <= max_y))
+        # Skin limit near the edges, then keep descending inward past any dip
+        inside = (X >= min_x) & (X <= max_x) & (Y >= min_y) & (Y <= max_y)
         need = active & inside
-        T = np.full(X.shape, np.inf)
-        for j, i in zip(*np.nonzero(need)):
-            z = sample(xs[i], ys[j])
-            if not np.isnan(z):
-                T[j, i] = z
-        # 3x3 neighbourhood minimum
-        Tp = np.pad(T, 1, constant_values=np.inf)
+        Tp = np.pad(np.where(np.isfinite(T), T, np.inf), 1, constant_values=np.inf)
         Tmin = np.min(np.stack([Tp[dj:dj + ny, di:di + nx]
                                 for dj in range(3) for di in range(3)]), axis=0)
         L_skin = np.where(need, np.minimum(L, Tmin - skin), L)
         clamped = need & (L_skin < L - 1e-9)
         L = L_skin
-        # Where the skin limit pulled the underside down (terrain dips just
-        # inside an edge), keep descending at the overhang angle further in
-        # instead of climbing back up to the flare. Otherwise the underside
-        # would copy the dip's flat floor and leave an unprintable overhang.
         if clamped.any():
-            # Corner squares are left out: there a sweep from one edge would
-            # pull the neighbouring edge's wall down into a tall flat face.
             mid_x = (xs > min_x + ix) & (xs < max_x - ix)
             mid_y = (ys > min_y + iy) & (ys < max_y - iy)
 
@@ -6911,61 +7200,62 @@ class DEMPRINT_OT_Process(Operator):
                 prev = None
                 for r in inward_rows:
                     if prev is not None:
-                        cap = cap - abs(coords[r] - coords[prev]) * cot
+                        cap = cap - abs(coords[r] - coords[prev]) * cot_f
                     cap = np.where(Cv[r] & lanes, np.minimum(cap, Lv[r]), cap)
                     Lv[r] = np.where(lanes, np.minimum(Lv[r], cap), Lv[r])
                     prev = r
-            in_w = [i for i in range(nx) if min_x <= xs[i] <= min_x + ix]
-            in_e = [i for i in range(nx) if max_x - ix <= xs[i] <= max_x][::-1]
-            in_s = [j for j in range(ny) if min_y <= ys[j] <= min_y + iy]
-            in_n = [j for j in range(ny) if max_y - iy <= ys[j] <= max_y][::-1]
-            sweep(L.T, clamped.T, xs, in_w, mid_y)   # rows of L.T are x columns
-            sweep(L.T, clamped.T, xs, in_e, mid_y)
-            sweep(L, clamped, ys, in_s, mid_x)
-            sweep(L, clamped, ys, in_n, mid_x)
-            print(f"  Skin limit applied at {int(clamped.sum()):,} points "
-                  f"(terrain dips near an edge)")
+            sweep(L.T, clamped.T, xs, [i for i in range(nx) if min_x <= xs[i] <= min_x + ix], mid_y)
+            sweep(L.T, clamped.T, xs, [i for i in range(nx) if max_x - ix <= xs[i] <= max_x][::-1], mid_y)
+            sweep(L, clamped, ys, [j for j in range(ny) if min_y <= ys[j] <= min_y + iy], mid_x)
+            sweep(L, clamped, ys, [j for j in range(ny) if max_y - iy <= ys[j] <= max_y][::-1], mid_x)
+            print(f"  Skin limit applied at {int(clamped.sum()):,} points (terrain dips near an edge)")
         L = np.maximum(L, deep)
-        print(f"  Envelope grid: {nx} x {ny}, {int(active.sum()):,} raised points")
 
-        # --- Build the envelope solid ----------------------------------------
+        if cells_x:
+            C, _nh = cell_roofs(X, Y, T, cells_x, cells_y)
+            L = np.maximum(L, C)
+
+        # ---------------------------------------------------------------
+        # Envelope solid
+        # ---------------------------------------------------------------
         all_objs = [dem_obj] + [o for o in overlay_objs if o is not None]
         z_top = max(max((o.matrix_world @ Vector(c)).z for c in o.bound_box)
                     for o in all_objs) + 5.0 * k
 
-        # Underside: fine triangles only in the band around the edges; the
-        # flat trunk floor inside is one polygon, and the top is one polygon
-        # over the outer ring. Keeps the boolean fast on 4M-vertex terrain.
-        def index_of(arr, val):
-            return int(np.argmin(np.abs(arr - val)))
-        ia = index_of(xs, min_x + ix + eps); ib = index_of(xs, max_x - ix - eps)
-        ja = index_of(ys, min_y + iy + eps); jb = index_of(ys, max_y - iy - eps)
-
         bm = bmesh.new()
         bot = {}
+
         def bv(j, i):
             v = bot.get((j, i))
             if v is None:
                 v = bm.verts.new((xs[i], ys[j], L[j, i]))
                 bot[(j, i)] = v
             return v
+
+        # With no cells, the middle of the trunk is flat: one polygon instead
+        # of thousands of triangles keeps the boolean fast.
+        flat = None
+        if not cells_x:
+            c = 0.3 * R0 + eps
+            fx = [i for i in range(nx) if min_x + ix + c <= xs[i] <= max_x - ix - c]
+            fy = [j for j in range(ny) if min_y + iy + c <= ys[j] <= max_y - iy - c]
+            if len(fx) > 2 and len(fy) > 2 and np.all(L[fy[0]:fy[-1] + 1, fx[0]:fx[-1] + 1] <= deep + 1e-9):
+                flat = (fx[0], fx[-1], fy[0], fy[-1])
         for j in range(ny - 1):
             for i in range(nx - 1):
-                if ia <= i < ib and ja <= j < jb:
-                    continue  # inside the flat trunk floor
-                a, b, c, d = bv(j, i), bv(j, i + 1), bv(j + 1, i + 1), bv(j + 1, i)
-                bm.faces.new((a, d, c)); bm.faces.new((a, c, b))
-        # Trunk floor polygon (same winding as the triangles: facing down)
-        floor = ([bv(ja, i) for i in range(ia, ib + 1)] +
-                 [bv(j, ib) for j in range(ja + 1, jb + 1)] +
-                 [bv(jb, i) for i in range(ib - 1, ia - 1, -1)] +
-                 [bv(j, ia) for j in range(jb - 1, ja, -1)])
-        bm.faces.new(list(reversed(floor)))
-        # Outer ring, top polygon and side walls
-        ring = ([(0, i) for i in range(nx)] +
-                [(j, nx - 1) for j in range(1, ny)] +
-                [(ny - 1, i) for i in range(nx - 2, -1, -1)] +
-                [(j, 0) for j in range(ny - 2, 0, -1)])
+                if flat and flat[0] <= i < flat[1] and flat[2] <= j < flat[3]:
+                    continue
+                a, b, c_, d = bv(j, i), bv(j, i + 1), bv(j + 1, i + 1), bv(j + 1, i)
+                bm.faces.new((a, d, c_)); bm.faces.new((a, c_, b))
+        if flat:
+            ia, ib, ja, jb = flat
+            floor = ([bv(ja, i) for i in range(ia, ib + 1)] +
+                     [bv(j, ib) for j in range(ja + 1, jb + 1)] +
+                     [bv(jb, i) for i in range(ib - 1, ia - 1, -1)] +
+                     [bv(j, ia) for j in range(jb - 1, ja, -1)])
+            bm.faces.new(list(reversed(floor)))
+        ring = ([(0, i) for i in range(nx)] + [(j, nx - 1) for j in range(1, ny)] +
+                [(ny - 1, i) for i in range(nx - 2, -1, -1)] + [(j, 0) for j in range(ny - 2, 0, -1)])
         top = [bm.verts.new((xs[i], ys[j], z_top)) for (j, i) in ring]
         bm.faces.new(top)
         for n in range(len(ring)):
@@ -6979,67 +7269,271 @@ class DEMPRINT_OT_Process(Operator):
         context.collection.objects.link(env)
         print(f"  Envelope: {len(env_mesh.polygons):,} faces")
 
-        L_grid = (xs, ys, L)
-
-        def intersect(obj, label):
-            """INTERSECT obj with the envelope; restore the original on failure."""
-            backup = obj.data.copy()
-            n_before = len(obj.data.vertices)
-            bpy.context.view_layer.objects.active = obj
-            bpy.ops.object.select_all(action='DESELECT')
-            obj.select_set(True)
-            ok = False
-            for solver in ('EXACT', 'FLOAT'):
-                mod = obj.modifiers.new(name="Boolean_Trunk", type='BOOLEAN')
-                mod.operation = 'INTERSECT'
-                mod.object = env
-                _set_bool_solver(mod, solver)
-                try:
-                    bpy.ops.object.modifier_apply(modifier=mod.name)
-                except Exception as e:
-                    print(f"    {label}: {solver} boolean failed: {e}")
-                    if mod.name in obj.modifiers:
-                        obj.modifiers.remove(mod)
+        # ---------------------------------------------------------------
+        # Filename label, inlaid flush in the south face of the trunk
+        # ---------------------------------------------------------------
+        label_obj = None
+        if label_text:
+            # Try the trunk faces in order S, E, W, N: each is usable where
+            # the trunk wall rises far enough before meeting the sloped
+            # underside. Text reads for someone looking at that face.
+            denom = 1.0 - tan_t * cot_f
+            margin = 1.0 * k
+            st, ct = math.sin(math.radians(taper)), math.cos(math.radians(taper))
+            if cot_t is None:
+                st, ct = 0.0, 1.0
+            span = props.label_height * k * 0.75 * len(label_text) / 2 + 2 * k
+            faces = [
+                # name, edge profile, coords, centre, inset, outward(x,y), right(x,y), base point fn
+                ("south", prof_s, xs, cx, iy, (0.0, -1.0), (1.0, 0.0),
+                 lambda sh: (cx, min_y + iy - sh * tan_t)),
+                ("east", prof_e, ys, cy, ix, (1.0, 0.0), (0.0, 1.0),
+                 lambda sh: (max_x - ix + sh * tan_t, cy)),
+                ("west", prof_w, ys, cy, ix, (-1.0, 0.0), (0.0, -1.0),
+                 lambda sh: (min_x + ix - sh * tan_t, cy)),
+                ("north", prof_n, xs, cx, iy, (0.0, 1.0), (-1.0, 0.0),
+                 lambda sh: (cx, max_y - iy + sh * tan_t)),
+            ]
+            placed = False
+            avail_report = []
+            for name, prof, coords, centre, inset, (ox, oy), (rx, ry), base_pt in faces:
+                sel = (coords >= centre - span) & (coords <= centre + span)
+                pv = prof[sel]
+                pv = pv[~np.isnan(pv)]
+                if len(pv) == 0 or denom <= 0:
                     continue
-                if len(obj.data.vertices) > 0:
-                    ok = True
+                avail = (pv.min() - band - base_z - inset * cot_f) / denom
+                avail_report.append(f"{name} {max(avail, 0)/k:.1f}")
+                h_txt = min(props.label_height * k, avail - 2 * margin)
+                if h_txt < 2.5 * k:
+                    continue
+                sh = margin + h_txt / 2.0
+                px, py = base_pt(sh)
+                basis = ((rx, ry, 0.0),
+                         (ox * st, oy * st, ct),
+                         (ox * ct, oy * ct, -st))
+                label_obj, cutter = self._make_inlay_label(
+                    context, label_text, h_txt, props.label_depth * k,
+                    Vector((px, py, base_z + sh)), 0.0, k, basis=basis)
+                ok_cut = self._boolean_apply(env, cutter, 'DIFFERENCE', "label recess")
+                bpy.data.objects.remove(cutter, do_unlink=True)
+                if ok_cut:
+                    placed = True
+                    print(f"  Label '{label_text}' inlaid in {name} trunk face "
+                          f"({h_txt/k:.1f} mm tall)")
                     break
-                print(f"    {label}: {solver} boolean emptied the mesh, retrying")
-                old = obj.data
-                obj.data = backup.copy()
-                bpy.data.meshes.remove(old)
-            if ok:
-                bpy.data.meshes.remove(backup)
-                print(f"    {label}: {n_before:,} -> {len(obj.data.vertices):,} verts")
-            else:
-                old = obj.data
-                obj.data = backup
-                if old is not backup and old.users == 0:
-                    bpy.data.meshes.remove(old)
-                print(f"    {label}: left unchanged (boolean failed)")
-            return ok
+                bpy.data.objects.remove(label_obj, do_unlink=True)
+                label_obj = None
+            avail = 0.0
+            if not placed:
+                # Fall back to the bottom: find a solid patch (no cell) inside
+                # the trunk, nearest the south side, and inlay it there,
+                # mirrored so it reads from below.
+                h_b = props.label_height * k
+                half_w = 0.4 * h_b * len(label_text) + 1.0 * k
+                half_h = h_b / 2.0 + 1.0 * k
+                spot = None
+                cands = [(cx, yy) for yy in np.arange(min_y + iy + half_h + 1.5 * k,
+                                                     max_y - iy - half_h, 2.0 * k)]
+                cands += [(xx, yy) for yy in np.arange(min_y + iy + half_h + 1.5 * k,
+                                                      max_y - iy - half_h, 4.0 * k)
+                          for xx in np.arange(min_x + ix + half_w + 1.5 * k,
+                                              max_x - ix - half_w, 4.0 * k)]
+                for (px, py) in cands:
+                    mx = (xs >= px - half_w) & (xs <= px + half_w)
+                    my = (ys >= py - half_h) & (ys <= py + half_h)
+                    sub = np.ix_(my, mx)
+                    if (np.all(L[sub] <= deep + 1e-9) and
+                            np.all(sdf_base[sub] < -1.0 * k)):
+                        spot = (px, py)
+                        break
+                if spot:
+                    label_obj, cutter = self._make_inlay_label(
+                        context, label_text, h_b, props.label_depth * k,
+                        Vector((spot[0], spot[1], base_z)), 0.0, k,
+                        basis=((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)))
+                    ok_cut = self._boolean_apply(env, cutter, 'DIFFERENCE', "label recess")
+                    bpy.data.objects.remove(cutter, do_unlink=True)
+                    if ok_cut:
+                        print(f"  Label '{label_text}' inlaid in the bottom (trunk faces too "
+                              f"short: {', '.join(avail_report)} mm); reads from below")
+                    else:
+                        bpy.data.objects.remove(label_obj, do_unlink=True)
+                        label_obj = None
+                else:
+                    print(f"  Label skipped: trunk faces too short ({', '.join(avail_report)} mm) "
+                          f"and no solid patch on the bottom")
 
-        terrain_ok = intersect(dem_obj, "Terrain")
-
-        # Overlays (buildings, roads, ...) extend below the terrain surface.
-        # Near the edges that part would now hang out under the sloped
-        # underside, so clip any overlay that dips below L.
+        # ---------------------------------------------------------------
+        # Intersect terrain and overlays with the envelope
+        # ---------------------------------------------------------------
+        L_grid = (xs, ys, L)
+        terrain_ok = self._boolean_apply(dem_obj, env, 'INTERSECT', "Terrain", keep_on_fail=True)
         if terrain_ok:
             for obj in overlay_objs:
                 if obj is None or obj.type != 'MESH' or len(obj.data.vertices) == 0:
                     continue
                 if self._dips_below_envelope(obj, L_grid):
-                    intersect(obj, obj.name)
+                    self._boolean_apply(obj, env, 'INTERSECT', obj.name, keep_on_fail=True)
+        elif label_obj:
+            bpy.data.objects.remove(label_obj, do_unlink=True)
+            label_obj = None
 
         bpy.data.objects.remove(env, do_unlink=True)
-        bpy.data.meshes.remove(env_mesh) if env_mesh.users == 0 else None
+        if env_mesh.users == 0:
+            bpy.data.meshes.remove(env_mesh)
+        print("✓ Trunk base shaped" if terrain_ok else
+              "  WARNING: trunk base could not be applied; tile keeps straight sides")
+        return terrain_ok, label_obj
 
-        dem_obj = bpy.data.objects.get(dem_obj_name)
-        if terrain_ok:
-            print(f"✓ Trunk base shaped")
+    def add_box_side_label(self, context, dem_obj, text, props):
+        """Inlay the label flush into the south wall of a plain (box) tile."""
+        import numpy as np
+        from mathutils.bvhtree import BVHTree
+        mw = dem_obj.matrix_world
+        bbox = [mw @ Vector(c) for c in dem_obj.bound_box]
+        min_x = min(v.x for v in bbox); max_x = max(v.x for v in bbox)
+        min_y = min(v.y for v in bbox)
+        base_z = min(v.z for v in bbox); top_z = max(v.z for v in bbox)
+        k = (max_x - min_x) / props.output_width
+        cx = (min_x + max_x) / 2.0
+        dg = context.evaluated_depsgraph_get()
+        bvh = BVHTree.FromObject(dem_obj, dg)
+        inv = mw.inverted()
+        d = (inv.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        span = props.label_height * k * 0.75 * len(text) / 2 + 2 * k
+        zs = []
+        for x in np.linspace(cx - span, cx + span, 60):
+            hit = bvh.ray_cast(inv @ Vector((x, min_y + 0.01 * k, top_z + 10 * k)), d)[0]
+            if hit is not None:
+                zs.append((mw @ hit).z)
+        if not zs:
+            print("  Label skipped: could not find the south edge")
+            return None
+        avail = min(zs) - base_z
+        h_txt = min(props.label_height * k, avail - 2.0 * k)
+        if h_txt < 2.5 * k:
+            # Too short: inlay in the bottom centre instead, reading from below
+            cy = (min_y + max(v.y for v in bbox)) / 2.0
+            label_obj, cutter = self._make_inlay_label(
+                context, text, props.label_height * k, props.label_depth * k,
+                Vector((cx, cy, base_z)), 0.0, k,
+                basis=((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)))
+            print(f"  South wall only ~{avail/k:.1f} mm tall; label goes on the bottom")
         else:
-            print(f"  WARNING: trunk base could not be applied; tile keeps straight sides")
-        return terrain_ok
+            origin = Vector((cx, min_y, base_z + 1.0 * k + h_txt / 2.0))
+            label_obj, cutter = self._make_inlay_label(context, text, h_txt,
+                                                       props.label_depth * k, origin, 0.0, k)
+        ok = self._boolean_apply(dem_obj, cutter, 'DIFFERENCE', "label recess")
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        if not ok:
+            bpy.data.objects.remove(label_obj, do_unlink=True)
+            return None
+        print(f"  Label '{text}' inlaid in south wall ({h_txt/k:.1f} mm tall)")
+        return label_obj
+    
+    def _boolean_apply(self, obj, cutter, operation, label, keep_on_fail=True):
+        """Apply a boolean (EXACT, then FLOAT); restore the original on failure."""
+        backup = obj.data.copy()
+        n_before = len(obj.data.vertices)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.select_all(action='DESELECT')
+        obj.select_set(True)
+        ok = False
+        # MANIFOLD (Blender 4.5+) is fast and light on memory for watertight
+        # meshes; EXACT can need tens of GB when many cell walls cross the
+        # tile's large flat bottom face. Fall back to EXACT, then FLOAT.
+        for solver in ('MANIFOLD', 'EXACT', 'FLOAT'):
+            mod = obj.modifiers.new(name="Boolean_Trunk", type='BOOLEAN')
+            available = mod.bl_rna.properties['solver'].enum_items.keys()
+            if solver == 'MANIFOLD' and 'MANIFOLD' not in available:
+                obj.modifiers.remove(mod)
+                continue
+            mod.operation = operation
+            mod.object = cutter
+            _set_bool_solver(mod, solver)
+            try:
+                bpy.ops.object.modifier_apply(modifier=mod.name)
+            except Exception as e:
+                print(f"    {label}: {solver} boolean failed: {e}")
+                if mod.name in obj.modifiers:
+                    obj.modifiers.remove(mod)
+                continue
+            if len(obj.data.vertices) > 0:
+                ok = True
+                break
+            print(f"    {label}: {solver} boolean emptied the mesh, retrying")
+            old = obj.data
+            obj.data = backup.copy()
+            bpy.data.meshes.remove(old)
+        if ok:
+            bpy.data.meshes.remove(backup)
+            print(f"    {label}: {n_before:,} -> {len(obj.data.vertices):,} verts")
+        else:
+            old = obj.data
+            obj.data = backup
+            if old is not backup and old.users == 0:
+                bpy.data.meshes.remove(old)
+            print(f"    {label}: left unchanged (boolean failed)")
+        return ok
+
+    def _make_inlay_label(self, context, text, height, depth, origin, tilt_deg, k, basis=None):
+        """Build a flush inlay label and the matching recess cutter.
+
+        The label lies on a wall that faces south (-Y) and leans outward by
+        tilt_deg going up. Text reads left-to-right for someone looking at the
+        wall from the south. The label fills [0, depth] into the wall; the
+        cutter is the same outline from 0.3 mm outside the wall to the same
+        depth, so the recess matches the label exactly.
+        Returns (label_obj, cutter_obj).
+        """
+        from mathutils import Matrix
+
+        def text_mesh(name, z_lo, z_hi):
+            cu = bpy.data.curves.new(name, 'FONT')
+            cu.body = text
+            cu.align_x = 'CENTER'
+            cu.align_y = 'CENTER'
+            cu.size = 1.0
+            cu.extrude = (z_hi - z_lo) / 2.0
+            tmp = bpy.data.objects.new(name + "_tmp", cu)
+            context.collection.objects.link(tmp)
+            dg = context.evaluated_depsgraph_get()
+            me = bpy.data.meshes.new_from_object(tmp.evaluated_get(dg))
+            bpy.data.objects.remove(tmp, do_unlink=True)
+            bpy.data.curves.remove(cu)
+            xs_ = [v.co.x for v in me.vertices]; ys_ = [v.co.y for v in me.vertices]
+            s = height / max(max(ys_) - min(ys_), 1e-9)
+            mx = (max(xs_) + min(xs_)) / 2; my = (max(ys_) + min(ys_)) / 2
+            zc = (z_hi + z_lo) / 2.0
+            for v in me.vertices:
+                v.co = Vector(((v.co.x - mx) * s, (v.co.y - my) * s, v.co.z + zc))
+            # remove_doubles / normals for a clean closed solid
+            b = bmesh.new(); b.from_mesh(me)
+            bmesh.ops.remove_doubles(b, verts=b.verts[:], dist=1e-6 * max(height, 1.0))
+            bmesh.ops.recalc_face_normals(b, faces=b.faces[:])
+            b.to_mesh(me); b.free()
+            return me
+
+        t = math.radians(tilt_deg)
+        if basis is None:
+            # local x -> world +X, local y (text up) -> up the wall, local z -> out of the wall
+            basis = ((1.0, 0.0, 0.0),
+                     (0.0, -math.sin(t), math.cos(t)),
+                     (0.0, -math.cos(t), -math.sin(t)))
+        bx, by, bz = basis
+        rot = Matrix(((bx[0], by[0], bz[0]),
+                      (bx[1], by[1], bz[1]),
+                      (bx[2], by[2], bz[2]))).to_4x4()
+        xf = Matrix.Translation(origin) @ rot
+        objs = []
+        for name, lo, hi in (("Label", -depth, 0.0), ("Label_Cutter", -depth, 0.3 * k)):
+            me = text_mesh(name, lo, hi)
+            me.transform(xf)
+            ob = bpy.data.objects.new(name, me)
+            context.collection.objects.link(ob)
+            objs.append(ob)
+        return objs[0], objs[1]
 
     def _dips_below_envelope(self, obj, L_grid):
         """True if any vertex of obj sits below the envelope underside L(x,y)."""
@@ -7241,6 +7735,60 @@ class DEMPRINT_OT_BatchProcess(Operator):
         props = context.scene.dem_print_props
         return props.batch_folder and os.path.isdir(props.batch_folder)
     
+    def scan_batch_cut(self, context, props, dem_files):
+        """Import every tile at low detail to find the lowest point in the batch.
+
+        Returns the shared cut elevation (DEM units) or None. The cut sits
+        props.base_below_lowest mm (at print scale) below the lowest point.
+        """
+        import numpy as np
+        print("\n" + "=" * 70)
+        print(f"SCANNING {len(dem_files)} TILES FOR SHARED CUT ELEVATION")
+        print("=" * 70)
+        lowest = None
+        k_max = 0.0
+        original = props.dem_file
+        for n, path in enumerate(dem_files):
+            props.dem_file = path
+            bpy.ops.object.select_all(action='SELECT')
+            bpy.ops.object.delete(use_global=False)
+            obj = DEMPRINT_OT_Process.import_dem(self, context, props)
+            if obj is None:
+                print(f"  [{n+1}/{len(dem_files)}] {os.path.basename(path)}: import failed, skipped")
+                continue
+            for mod in obj.modifiers:
+                if mod.type == 'SUBSURF':
+                    mod.levels = props.batch_scan_levels
+            dg = context.evaluated_depsgraph_get()
+            ev = obj.evaluated_get(dg)
+            me = ev.to_mesh()
+            co = np.empty(len(me.vertices) * 3)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            m = np.array(obj.matrix_world)
+            z = co @ m[2, :3] + m[2, 3]
+            x = co @ m[0, :3] + m[0, 3]
+            zmin = float(z.min())
+            k = float(x.max() - x.min()) / props.output_width
+            ev.to_mesh_clear()
+            lowest = zmin if lowest is None else min(lowest, zmin)
+            k_max = max(k_max, k)
+            print(f"  [{n+1}/{len(dem_files)}] {os.path.basename(path)}: lowest {zmin:.2f}")
+            bpy.ops.object.select_all(action='SELECT')
+            bpy.ops.object.delete(use_global=False)
+            for coll in (bpy.data.meshes, bpy.data.images, bpy.data.textures):
+                for block in list(coll):
+                    if block.users == 0:
+                        coll.remove(block)
+        props.dem_file = original
+        if lowest is None:
+            return None
+        cut = lowest - props.base_below_lowest * k_max
+        print(f"  Lowest point in batch: {lowest:.2f}; shared cut: {cut:.2f} "
+              f"({props.base_below_lowest:.1f} mm below)")
+        print("=" * 70 + "\n")
+        return cut
+    
     def execute(self, context):
         props = context.scene.dem_print_props
         
@@ -7263,6 +7811,14 @@ class DEMPRINT_OT_BatchProcess(Operator):
             return {'CANCELLED'}
         
         dem_files.sort()
+        
+        # Shared cut: one bottom elevation for every tile so tops line up
+        if "dem_batch_cut_elevation" in context.scene:
+            del context.scene["dem_batch_cut_elevation"]
+        if props.auto_cut_elevation and props.batch_shared_cut:
+            shared_cut = self.scan_batch_cut(context, props, dem_files)
+            if shared_cut is not None:
+                context.scene["dem_batch_cut_elevation"] = shared_cut
         
         print("\n" + "="*70)
         print("BATCH PROCESSING")
@@ -7309,6 +7865,8 @@ class DEMPRINT_OT_BatchProcess(Operator):
         
         # Restore original setting
         props.dem_file = original_dem
+        if "dem_batch_cut_elevation" in context.scene:
+            del context.scene["dem_batch_cut_elevation"]
         
         batch_elapsed = time.time() - batch_start
         
@@ -7440,14 +7998,25 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.label(text="Base:", icon='MESH_CUBE')
         box.prop(props, "extrude_depth")
         box.prop(props, "auto_cut_elevation")
-        if not props.auto_cut_elevation:
+        if props.auto_cut_elevation:
+            box.prop(props, "base_below_lowest")
+            box.prop(props, "batch_shared_cut")
+            if props.batch_shared_cut:
+                box.prop(props, "batch_scan_levels")
+        else:
             box.prop(props, "cut_elevation")
         box.separator()
         box.prop(props, "use_trunk_base")
         if props.use_trunk_base:
             box.prop(props, "trunk_edge_wall")
             box.prop(props, "trunk_overhang_angle")
+            box.prop(props, "trunk_taper_angle")
             box.prop(props, "trunk_hole_margin")
+            box.prop(props, "trunk_hollow")
+            if props.trunk_hollow == 'AUTO':
+                box.prop(props, "trunk_wall")
+                box.prop(props, "cell_rib")
+                box.prop(props, "cell_roof_angle")
             inset = (props.output_width * props.mounting_hole_inset / 100.0
                      - props.mounting_hole_diameter / 2.0 - props.trunk_hole_margin)
             box.label(text=f"Trunk inset ~{inset:.1f} mm from each edge", icon='INFO')
@@ -7459,8 +8028,12 @@ class DEMPRINT_PT_MainPanel(Panel):
         # Text
         box = layout.box()
         box.label(text="Text:", icon='FONT_DATA')
-        box.prop(props, "deboss_filename")
-        box.prop(props, "text_depth")
+        box.prop(props, "label_mode")
+        if props.label_mode == 'SIDE':
+            box.prop(props, "label_height")
+            box.prop(props, "label_depth")
+        elif props.label_mode == 'BOTTOM':
+            box.prop(props, "text_depth")
         box.prop(props, "add_north_arrow")
         
         # Alignment cutouts
@@ -7480,8 +8053,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         if props.add_mounting_holes:
             box.prop(props, "mounting_hole_diameter")
             box.prop(props, "mounting_hole_inset")
-            row = box.row()
-            row.label(text=f"Uses cutout depth: {props.cutout_depth:.1f}mm", icon='INFO')
+            box.prop(props, "mounting_hole_depth")
         
         # Buildings
         box = layout.box()
@@ -8021,7 +8593,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.2")
+    print("DEM to 3D Print STL v9.3")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
