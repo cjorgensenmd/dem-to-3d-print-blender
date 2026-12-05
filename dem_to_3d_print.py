@@ -2,7 +2,11 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.3 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.4 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.4): Satellite texture. GeoTIFF orthophotos from a folder are
+  reprojected onto the tile and baked into a texture on the terrain's
+  upward-facing surface; exported as <tile>_terrain.obj/.mtl/.png (or GLB)
+  for full-color slicers. Other parts stay separate STLs.
 - NEW (9.3): Trunk has rounded corners centred on the screw holes and walls
   that taper outward (10 deg) up to the sloped underside. Optional open-bottom
   hollow cells with pointed roofs, sized per tile, only where they fit.
@@ -44,7 +48,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 3, 0),
+    "version": (9, 4, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -66,6 +70,7 @@ try:
         IntProperty, 
         BoolProperty,
         EnumProperty,
+        FloatVectorProperty,
         PointerProperty
     )
     from bpy.types import Operator, Panel, PropertyGroup
@@ -411,6 +416,395 @@ def _export_stl(filepath, use_selection=True, global_scale=1.0, ascii_format=Fal
         raise RuntimeError("No STL exporter available. Install the legacy STL addon from Blender Extensions.")
 
 
+
+# ===========================================================================
+# Satellite imagery support (v9.4): projections, GeoTIFF headers, PNG output
+# ---------------------------------------------------------------------------
+# Blender ships without GDAL or pyproj, so the transforms needed to line up
+# imagery with a DEM are implemented here with numpy. Covered: geographic
+# lat/lon, Web Mercator, every UTM zone (NAD83, NAD83(HARN), NAD83(2011),
+# WGS84) and the three Colorado State Plane zones (all NAD83 realisations,
+# metres and US survey feet). All NAD83 variants and WGS84 are treated as the
+# same datum (they differ by about 1 m, a quarter of a millimetre on a
+# 200 mm tile). If pyproj is importable it is used instead.
+# ===========================================================================
+
+_GRS80_A = 6378137.0
+_GRS80_F = 1.0 / 298.257222101
+_FTUS = 1200.0 / 3937.0
+
+_CO_SPCS = {   # lat_1, lat_2, lat_0, lon_0 (degrees); FE/FN 914401.8289 / 304800.6096 m
+    "north": (40.7833333333333, 39.7166666666667, 39.3333333333333, -105.5),
+    "central": (39.75, 38.45, 37.8333333333333, -105.5),
+    "south": (38.4333333333333, 37.2333333333333, 36.6666666666667, -105.5),
+}
+_CO_EPSG = {
+    26953: ("north", 1.0), 26954: ("central", 1.0), 26955: ("south", 1.0),
+    2231: ("north", _FTUS), 2232: ("central", _FTUS), 2233: ("south", _FTUS),
+    2772: ("north", 1.0), 2773: ("central", 1.0), 2774: ("south", 1.0),
+    2876: ("north", _FTUS), 2877: ("central", _FTUS), 2878: ("south", _FTUS),
+    6429: ("north", 1.0), 6427: ("central", 1.0), 6431: ("south", 1.0),
+    6430: ("north", _FTUS), 6428: ("central", _FTUS), 6432: ("south", _FTUS),
+    3503: ("north", 1.0), 3501: ("central", 1.0), 3505: ("south", 1.0),
+    3504: ("north", _FTUS), 3502: ("central", _FTUS), 3506: ("south", _FTUS),
+}
+
+
+def _crs_kind(epsg):
+    """Describe a supported EPSG code, or return None."""
+    e = int(epsg)
+    if e in (4326, 4269, 6318, 4152, 4759):
+        return ("geog",)
+    if e in (3857, 900913, 102100, 102113):
+        return ("merc",)
+    if 26901 <= e <= 26923:
+        return ("utm", e - 26900, False)
+    if 32601 <= e <= 32660:
+        return ("utm", e - 32600, False)
+    if 32701 <= e <= 32760:
+        return ("utm", e - 32700, True)
+    if 6330 <= e <= 6348:
+        return ("utm", e - 6329, False)
+    if 3740 <= e <= 3749:
+        return ("utm", e - 3730, False)
+    if e in (3750, 3751):
+        return ("utm", e - 3746, False)
+    if e in _CO_EPSG:
+        zone, unit = _CO_EPSG[e]
+        return ("lcc", zone, unit)
+    return None
+
+
+def _tm_consts():
+    f = _GRS80_F
+    n = f / (2 - f)
+    A = _GRS80_A / (1 + n) * (1 + n ** 2 / 4 + n ** 4 / 64)
+    alpha = (n / 2 - 2 * n ** 2 / 3 + 5 * n ** 3 / 16,
+             13 * n ** 2 / 48 - 3 * n ** 3 / 5,
+             61 * n ** 3 / 240)
+    beta = (n / 2 - 2 * n ** 2 / 3 + 37 * n ** 3 / 96,
+            n ** 2 / 48 + n ** 3 / 15,
+            17 * n ** 3 / 480)
+    delta = (2 * n - 2 * n ** 2 / 3 - 2 * n ** 3,
+             7 * n ** 2 / 3 - 8 * n ** 3 / 5,
+             56 * n ** 3 / 15)
+    return n, A, alpha, beta, delta
+
+
+def _utm_fwd(lon, lat, zone, south):
+    import numpy as np
+    n, A, alpha, _b, _d = _tm_consts()
+    k0 = 0.9996
+    lon0 = math.radians(-183.0 + 6.0 * zone)
+    phi = np.radians(lat); lam = np.radians(lon) - lon0
+    c = 2 * math.sqrt(n) / (1 + n)
+    t = np.sinh(np.arctanh(np.sin(phi)) - c * np.arctanh(c * np.sin(phi)))
+    xi_p = np.arctan2(t, np.cos(lam))
+    eta_p = np.arctanh(np.sin(lam) / np.sqrt(1 + t * t))
+    E = eta_p.copy(); N = xi_p.copy()
+    for j, a in enumerate(alpha, start=1):
+        E += a * np.cos(2 * j * xi_p) * np.sinh(2 * j * eta_p)
+        N += a * np.sin(2 * j * xi_p) * np.cosh(2 * j * eta_p)
+    return 500000.0 + k0 * A * E, (10000000.0 if south else 0.0) + k0 * A * N
+
+
+def _utm_inv(x, y, zone, south):
+    import numpy as np
+    n, A, _a, beta, delta = _tm_consts()
+    k0 = 0.9996
+    lon0 = math.radians(-183.0 + 6.0 * zone)
+    xi = (y - (10000000.0 if south else 0.0)) / (k0 * A)
+    eta = (x - 500000.0) / (k0 * A)
+    xi_p = xi.copy(); eta_p = eta.copy()
+    for j, b in enumerate(beta, start=1):
+        xi_p -= b * np.sin(2 * j * xi) * np.cosh(2 * j * eta)
+        eta_p -= b * np.cos(2 * j * xi) * np.sinh(2 * j * eta)
+    chi = np.arcsin(np.sin(xi_p) / np.cosh(eta_p))
+    phi = chi.copy()
+    for j, d in enumerate(delta, start=1):
+        phi += d * np.sin(2 * j * chi)
+    lam = lon0 + np.arctan2(np.sinh(eta_p), np.cos(xi_p))
+    return np.degrees(lam), np.degrees(phi)
+
+
+def _lcc_consts(zone):
+    lat1, lat2, lat0, lon0 = (math.radians(v) for v in _CO_SPCS[zone])
+    a = _GRS80_A
+    e = math.sqrt(2 * _GRS80_F - _GRS80_F ** 2)
+    m = lambda p: math.cos(p) / math.sqrt(1 - (e * math.sin(p)) ** 2)
+    t = lambda p: math.tan(math.pi / 4 - p / 2) / ((1 - e * math.sin(p)) / (1 + e * math.sin(p))) ** (e / 2)
+    nn = (math.log(m(lat1)) - math.log(m(lat2))) / (math.log(t(lat1)) - math.log(t(lat2)))
+    F = m(lat1) / (nn * t(lat1) ** nn)
+    rho0 = a * F * t(lat0) ** nn
+    return a, e, nn, F, rho0, lon0
+
+
+def _lcc_fwd(lon, lat, zone):
+    import numpy as np
+    a, e, nn, F, rho0, lon0 = _lcc_consts(zone)
+    phi = np.radians(lat)
+    t = np.tan(np.pi / 4 - phi / 2) / ((1 - e * np.sin(phi)) / (1 + e * np.sin(phi))) ** (e / 2)
+    rho = a * F * t ** nn
+    theta = nn * (np.radians(lon) - lon0)
+    return 914401.8289 + rho * np.sin(theta), 304800.6096 + rho0 - rho * np.cos(theta)
+
+
+def _lcc_inv(x, y, zone):
+    import numpy as np
+    a, e, nn, F, rho0, lon0 = _lcc_consts(zone)
+    dx = x - 914401.8289
+    dy = rho0 - (y - 304800.6096)
+    rho = np.sign(nn) * np.sqrt(dx * dx + dy * dy)
+    t = (rho / (a * F)) ** (1.0 / nn)
+    theta = np.arctan2(dx, dy)
+    lam = theta / nn + lon0
+    phi = np.pi / 2 - 2 * np.arctan(t)
+    for _ in range(8):
+        phi = np.pi / 2 - 2 * np.arctan(t * ((1 - e * np.sin(phi)) / (1 + e * np.sin(phi))) ** (e / 2))
+    return np.degrees(lam), np.degrees(phi)
+
+
+def _to_lonlat(x, y, epsg):
+    import numpy as np
+    k = _crs_kind(epsg)
+    if k is None:
+        raise ValueError(f"EPSG:{epsg} is not supported by the built-in projections")
+    if k[0] == "geog":
+        return np.asarray(x, float), np.asarray(y, float)
+    if k[0] == "merc":
+        R = 6378137.0
+        return np.degrees(x / R), np.degrees(2 * np.arctan(np.exp(y / R)) - np.pi / 2)
+    if k[0] == "utm":
+        return _utm_inv(np.asarray(x, float), np.asarray(y, float), k[1], k[2])
+    return _lcc_inv(np.asarray(x, float) * k[2], np.asarray(y, float) * k[2], k[1])
+
+
+def _from_lonlat(lon, lat, epsg):
+    import numpy as np
+    k = _crs_kind(epsg)
+    if k is None:
+        raise ValueError(f"EPSG:{epsg} is not supported by the built-in projections")
+    if k[0] == "geog":
+        return np.asarray(lon, float), np.asarray(lat, float)
+    if k[0] == "merc":
+        R = 6378137.0
+        return R * np.radians(lon), R * np.log(np.tan(np.pi / 4 + np.radians(lat) / 2))
+    if k[0] == "utm":
+        return _utm_fwd(np.asarray(lon, float), np.asarray(lat, float), k[1], k[2])
+    xm, ym = _lcc_fwd(np.asarray(lon, float), np.asarray(lat, float), k[1])
+    return xm / k[2], ym / k[2]
+
+
+def transform_points(x, y, src_epsg, dst_epsg):
+    """Transform coordinate arrays between two EPSG codes."""
+    import numpy as np
+    x = np.asarray(x, float); y = np.asarray(y, float)
+    if int(src_epsg) == int(dst_epsg):
+        return x, y
+    try:
+        from pyproj import Transformer
+        tr = Transformer.from_crs(int(src_epsg), int(dst_epsg), always_xy=True)
+        return tr.transform(x, y)
+    except Exception:
+        pass
+    lon, lat = _to_lonlat(x, y, src_epsg)
+    return _from_lonlat(lon, lat, dst_epsg)
+
+
+def read_geotiff_header(path):
+    """Read size, georeferencing and EPSG code from a GeoTIFF (no pixel data).
+
+    Returns dict(width, height, x0, y0, sx, sy, epsg) where (x0, y0) is the
+    outer top-left corner of the image and sx, sy are pixel sizes (sy > 0,
+    rows run south). Georeferencing comes from GeoTIFF tags or a .tfw/.wld
+    world file next to the image. epsg is None if the file doesn't say.
+    """
+    import struct
+    with open(path, "rb") as f:
+        bo = f.read(2)
+        if bo not in (b"II", b"MM"):
+            raise ValueError("not a TIFF file")
+        en = "<" if bo == b"II" else ">"
+        magic = struct.unpack(en + "H", f.read(2))[0]
+        big = magic == 43
+        if big:
+            f.read(4)
+            ifd = struct.unpack(en + "Q", f.read(8))[0]
+        else:
+            ifd = struct.unpack(en + "I", f.read(4))[0]
+        f.seek(ifd)
+        n = struct.unpack(en + ("Q" if big else "H"), f.read(8 if big else 2))[0]
+        sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8,
+                 11: 4, 12: 8, 16: 8, 17: 8, 18: 8}
+        fmts = {1: "B", 2: "c", 3: "H", 4: "I", 5: "II", 6: "b", 7: "B", 8: "h",
+                9: "i", 10: "ii", 11: "f", 12: "d", 16: "Q", 17: "q", 18: "Q"}
+        tags = {}
+        entry_len = 20 if big else 12
+        raw = f.read(n * entry_len)
+        for i in range(n):
+            e = raw[i * entry_len:(i + 1) * entry_len]
+            if big:
+                tag, typ, cnt = struct.unpack(en + "HHQ", e[:12]); val = e[12:20]
+            else:
+                tag, typ, cnt = struct.unpack(en + "HHI", e[:8]); val = e[8:12]
+            if tag not in (256, 257, 33550, 33922, 34264, 34735) or typ not in sizes:
+                continue
+            nbytes = sizes[typ] * cnt
+            if nbytes > len(val):
+                off = struct.unpack(en + ("Q" if big else "I"), val)[0]
+                pos = f.tell(); f.seek(off); data = f.read(nbytes); f.seek(pos)
+            else:
+                data = val[:nbytes]
+            fmt = fmts[typ]
+            per = len(fmt)
+            vals = struct.unpack(en + fmt * cnt, data[:sizes[typ] * cnt]) if per == 1 else \
+                struct.unpack(en + fmt * cnt, data)
+            tags[tag] = vals
+    hdr = {"width": tags[256][0], "height": tags[257][0], "epsg": None}
+    keys = tags.get(34735)
+    raster_type = 1
+    if keys and len(keys) >= 4:
+        for i in range(keys[3]):
+            kid, loc, cnt, val = keys[4 + 4 * i: 8 + 4 * i]
+            if loc != 0:
+                continue
+            if kid == 1025:
+                raster_type = val
+            elif kid == 3072 and val not in (0, 32767):
+                hdr["epsg"] = val
+            elif kid == 2048 and val not in (0, 32767) and hdr["epsg"] is None:
+                hdr["epsg"] = val
+    if 34264 in tags:
+        m = tags[34264]
+        hdr.update(x0=m[3], y0=m[7], sx=m[0], sy=-m[5])
+    elif 33550 in tags and 33922 in tags:
+        sx, sy = tags[33550][0], tags[33550][1]
+        I, J, _K, X, Y, _Z = tags[33922][:6]
+        hdr.update(x0=X - I * sx, y0=Y + J * sy, sx=sx, sy=sy)
+        if raster_type == 2:          # PixelIsPoint: tiepoint is a pixel centre
+            hdr["x0"] -= sx / 2; hdr["y0"] += sy / 2
+    else:
+        base = os.path.splitext(path)[0]
+        for ext in (".tfw", ".tifw", ".wld", ".TFW"):
+            if os.path.exists(base + ext):
+                with open(base + ext) as w:
+                    A, D, B, E, C, F = (float(v) for v in w.read().split()[:6])
+                hdr.update(x0=C - A / 2, y0=F - E / 2, sx=A, sy=-E)
+                break
+        else:
+            raise ValueError("no georeferencing (GeoTIFF tags or world file)")
+    return hdr
+
+
+def write_png_rgb(path, rgb):
+    """Write an (H, W, 3) uint8 array as a PNG (no colour management)."""
+    import struct, zlib
+    import numpy as np
+    h, w, _ = rgb.shape
+    rows = np.empty((h, 1 + w * 3), dtype=np.uint8)
+    rows[:, 0] = 0
+    rows[:, 1:] = rgb.reshape(h, w * 3)
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)))
+        f.write(chunk(b"IEND", b""))
+
+
+_IMAGERY_HEADERS = {}     # path -> (mtime, header)
+_IMAGERY_PIXELS = {}      # path -> (mtime, uint8 array H x W x 3), at most 2 kept
+
+
+def _imagery_index(folder):
+    """Headers of every GeoTIFF in a folder (cached by modification time)."""
+    out = []
+    if not folder or not os.path.isdir(folder):
+        return out
+    for name in sorted(os.listdir(folder)):
+        if not name.lower().endswith((".tif", ".tiff")):
+            continue
+        p = os.path.join(folder, name)
+        mt = os.path.getmtime(p)
+        cached = _IMAGERY_HEADERS.get(p)
+        if cached and cached[0] == mt:
+            out.append((p, cached[1]))
+            continue
+        try:
+            hdr = read_geotiff_header(p)
+        except Exception as e:
+            print(f"  Imagery: skipping {name}: {e}")
+            continue
+        _IMAGERY_HEADERS[p] = (mt, hdr)
+        out.append((p, hdr))
+    return out
+
+
+def _imagery_pixels(path):
+    """RGB pixels of an imagery file as uint8 (rows north to south)."""
+    import numpy as np
+    mt = os.path.getmtime(path)
+    hit = _IMAGERY_PIXELS.get(path)
+    if hit and hit[0] == mt:
+        return hit[1]
+    img = bpy.data.images.load(path, check_existing=False)
+    try:
+        img.colorspace_settings.name = 'Non-Color'
+    except Exception:
+        pass
+    img.alpha_mode = 'CHANNEL_PACKED'
+    w, h = img.size
+    ch = img.channels
+    buf = np.empty(w * h * ch, dtype=np.float32)
+    img.pixels.foreach_get(buf)
+    bpy.data.images.remove(img)
+    arr = buf.reshape(h, w, ch)[::-1, :, :3]
+    if ch == 1 or ch == 2:
+        arr = np.repeat(buf.reshape(h, w, ch)[::-1, :, :1], 3, axis=2)
+    rgb = np.clip(arr * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    del buf, arr
+    while len(_IMAGERY_PIXELS) >= 2:
+        _IMAGERY_PIXELS.pop(next(iter(_IMAGERY_PIXELS)))
+    _IMAGERY_PIXELS[path] = (mt, rgb)
+    return rgb
+
+
+def _dem_crs_epsg(context, props):
+    """EPSG of the coordinates the DEM was imported in, or None."""
+    s = props.raster_crs.strip().upper().replace("EPSG:", "")
+    if s.isdigit():
+        return int(s)
+    try:
+        hdr = read_geotiff_header(bpy.path.abspath(props.dem_file))
+        if hdr.get("epsg"):
+            return int(hdr["epsg"])
+    except Exception:
+        pass
+    scene = context.scene
+    for val in (getattr(getattr(scene, "geoscn", None), "crs", None), scene.get("SRID")):
+        if val:
+            v = str(val).upper().replace("EPSG:", "")
+            if v.isdigit():
+                return int(v)
+    return None
+
+
+def _geoscn_origin(scene):
+    try:
+        g = scene.geoscn
+        if g.crsx or g.crsy:
+            return float(g.crsx), float(g.crsy)
+    except Exception:
+        pass
+    try:
+        return float(scene["crs x"]), float(scene["crs y"])
+    except Exception:
+        return 0.0, 0.0
+
+
 class DEMPrintProperties(PropertyGroup):
     """Properties for DEM processing"""
     
@@ -645,6 +1039,60 @@ class DEMPrintProperties(PropertyGroup):
         default=10.0,
         min=1.0,
         max=50.0
+    )
+    
+    # Satellite imagery texture (v9.4)
+    imagery_enabled: BoolProperty(
+        name="Satellite Texture",
+        description="Drape orthophoto imagery over the terrain's top surface and export a "
+                    "textured OBJ/GLB for full-color slicers (FullSpectrum, ColorStack, Bambu "
+                    "mixed filaments). Other parts stay separate STLs",
+        default=False
+    )
+    
+    imagery_folder: StringProperty(
+        name="Imagery Folder",
+        description="Folder of georeferenced GeoTIFFs (e.g. NAIP or county orthophotos). Tiles "
+                    "may straddle several images; any coordinate system the add-on knows is fine",
+        subtype='DIR_PATH',
+        default=""
+    )
+    
+    imagery_crs: StringProperty(
+        name="Imagery CRS",
+        description="Only if the GeoTIFFs don't carry their coordinate system, e.g. EPSG:26913",
+        default=""
+    )
+    
+    imagery_resolution: IntProperty(
+        name="Texture Size (px)",
+        description="Texture width in pixels. 4096 on a 200 mm tile is about 0.05 mm per "
+                    "pixel, well below what a 0.4 mm nozzle can show",
+        default=4096,
+        min=512,
+        max=16384
+    )
+    
+    imagery_base_color: FloatVectorProperty(
+        name="Side Color",
+        description="Single color for the sides, underside and anything the imagery doesn't "
+                    "cover",
+        subtype='COLOR',
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=(0.45, 0.40, 0.33)
+    )
+    
+    imagery_format: EnumProperty(
+        name="Textured Format",
+        description="File type for the textured terrain",
+        items=[
+            ('OBJ', "OBJ", "OBJ + MTL + PNG (widest support)"),
+            ('GLB', "GLB", "Single binary glTF file with the texture inside"),
+            ('BOTH', "Both", "Write OBJ and GLB"),
+        ],
+        default='OBJ'
     )
     
     # Tapered "trunk" base (v9.2)
@@ -1155,7 +1603,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.3")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.4")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -1481,6 +1929,17 @@ class DEMPRINT_OT_Process(Operator):
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 label_obj = self.add_box_side_label(context, dem_obj, label_text, props)
             
+            # Satellite texture: bake while still in DEM coordinates
+            imagery_info = None
+            if props.imagery_enabled:
+                self.report({'INFO'}, "Baking satellite texture...")
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                try:
+                    imagery_info = self.bake_imagery_texture(context, dem_obj, props)
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    print(f"  Imagery: failed ({e}); continuing without texture")
+            
             # Step 11: Scale to print size
             self.report({'INFO'}, "Step 11/12: Scaling to print size...")
             dem_obj = bpy.data.objects.get(dem_obj_name)
@@ -1679,6 +2138,18 @@ class DEMPRINT_OT_Process(Operator):
                 if label_obj:
                     label_output = self.export_stl(label_obj, props, "_label")
                     print(f"  Label exported: {os.path.basename(label_output)}")
+            
+            # Textured terrain (OBJ/GLB) for full-color slicers
+            if imagery_info:
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                if dem_obj is not None and dem_obj.type == 'MESH':
+                    try:
+                        self.export_textured_terrain(context, dem_obj, props, imagery_info)
+                    except Exception as e:
+                        import traceback; traceback.print_exc()
+                        print(f"  Imagery: textured export failed ({e})")
+                else:
+                    print("  Imagery: terrain was split into several bodies; textured export skipped")
             
             elapsed_time = time.time() - start_time
             
@@ -7432,6 +7903,184 @@ class DEMPRINT_OT_Process(Operator):
         print(f"  Label '{text}' inlaid in south wall ({h_txt/k:.1f} mm tall)")
         return label_obj
     
+    def _output_base(self, props, suffix):
+        name = os.path.splitext(os.path.basename(props.dem_file))[0]
+        folder = props.output_path if (props.output_path and os.path.isdir(props.output_path)) \
+            else os.path.dirname(props.dem_file)
+        return os.path.join(folder, f"{name}{suffix}")
+
+    def bake_imagery_texture(self, context, dem_obj, props):
+        """Render the satellite imagery for this tile into a PNG texture.
+
+        Runs before scaling, while the terrain is still in DEM coordinates.
+        The texture is a north-up image of exactly the tile's footprint,
+        resampled from every GeoTIFF in props.imagery_folder that covers it
+        (reprojected if the imagery uses a different coordinate system).
+        A strip of the base colour is added along the bottom of the image:
+        sides, underside and cells are mapped there, so only the upward-facing
+        terrain carries the photo.
+
+        Returns a dict used later by export_textured_terrain(), or None.
+        """
+        import numpy as np
+        folder = bpy.path.abspath(props.imagery_folder)
+        index = _imagery_index(folder)
+        if not index:
+            print(f"  Imagery: no GeoTIFFs found in {folder}")
+            return None
+        dem_epsg = _dem_crs_epsg(context, props)
+        if dem_epsg is None:
+            print("  Imagery: the DEM's coordinate system is unknown; set Raster CRS "
+                  "(e.g. EPSG:2232) under DEM import")
+            return None
+
+        mw = dem_obj.matrix_world
+        bbox = [mw @ Vector(c) for c in dem_obj.bound_box]
+        ox, oy = _geoscn_origin(context.scene)
+        x0 = min(v.x for v in bbox) + ox; x1 = max(v.x for v in bbox) + ox
+        y0 = min(v.y for v in bbox) + oy; y1 = max(v.y for v in bbox) + oy
+
+        N = int(props.imagery_resolution)
+        M = max(16, int(round(N * (y1 - y0) / (x1 - x0))))
+        pad = 16
+        base = np.array([round(c * 255) for c in props.imagery_base_color[:3]], dtype=np.uint8)
+        tex = np.empty((M, N, 3), dtype=np.uint8)
+        filled = np.zeros((M, N), dtype=bool)
+        xs = x0 + (np.arange(N) + 0.5) * (x1 - x0) / N
+        ys = y1 - (np.arange(M) + 0.5) * (y1 - y0) / M        # row 0 = north edge
+
+        used = []
+        reprojected = set()
+        for path, hdr in index:
+            img_epsg = int(props.imagery_crs.upper().replace("EPSG:", "")) \
+                if props.imagery_crs.strip() else hdr.get("epsg")
+            if img_epsg is None:
+                print(f"  Imagery: {os.path.basename(path)} has no CRS; set Imagery CRS")
+                continue
+            try:
+                cx, cy = transform_points([x0, x1, x1, x0, (x0 + x1) / 2],
+                                          [y0, y0, y1, y1, (y0 + y1) / 2], dem_epsg, img_epsg)
+            except ValueError as e:
+                print(f"  Imagery: {e}")
+                return None
+            ix0 = hdr["x0"]; ix1 = hdr["x0"] + hdr["width"] * hdr["sx"]
+            iy1 = hdr["y0"]; iy0 = hdr["y0"] - hdr["height"] * hdr["sy"]
+            if max(cx) < ix0 or min(cx) > ix1 or max(cy) < iy0 or min(cy) > iy1:
+                continue
+            rgb = _imagery_pixels(path)
+            h, w, _ = rgb.shape
+            hit_any = False
+            for r0 in range(0, M, 256):
+                r1 = min(M, r0 + 256)
+                X, Y = np.meshgrid(xs, ys[r0:r1])
+                if img_epsg != dem_epsg:
+                    X, Y = transform_points(X.ravel(), Y.ravel(), dem_epsg, img_epsg)
+                    X = np.asarray(X).reshape(r1 - r0, N); Y = np.asarray(Y).reshape(r1 - r0, N)
+                col = (X - hdr["x0"]) / hdr["sx"] - 0.5
+                row = (hdr["y0"] - Y) / hdr["sy"] - 0.5
+                inside = (col >= 0) & (col <= w - 1) & (row >= 0) & (row <= h - 1)
+                todo = inside & ~filled[r0:r1]
+                if not todo.any():
+                    continue
+                c = col[todo]; r = row[todo]
+                c0 = np.minimum(np.floor(c).astype(np.int64), w - 2); r0i = np.minimum(np.floor(r).astype(np.int64), h - 2)
+                fc = (c - c0)[:, None]; fr = (r - r0i)[:, None]
+                p = (rgb[r0i, c0] * (1 - fc) * (1 - fr) + rgb[r0i, c0 + 1] * fc * (1 - fr) +
+                     rgb[r0i + 1, c0] * (1 - fc) * fr + rgb[r0i + 1, c0 + 1] * fc * fr)
+                # Pure black is "no data" in most orthophoto products
+                ok = p.max(axis=1) > 0.5
+                block = tex[r0:r1]; fblock = filled[r0:r1]
+                idx = np.nonzero(todo)
+                sel = (idx[0][ok], idx[1][ok])
+                block[sel] = np.clip(p[ok] + 0.5, 0, 255).astype(np.uint8)
+                fblock[sel] = True
+                hit_any = True
+            if hit_any:
+                used.append(os.path.basename(path))
+                if img_epsg != dem_epsg:
+                    reprojected.add(img_epsg)
+            if filled.all():
+                break
+
+        coverage = filled.mean()
+        if coverage == 0:
+            print("  Imagery: no GeoTIFF in the folder covers this tile")
+            return None
+        tex[~filled] = base
+        out = np.empty((M + pad, N, 3), dtype=np.uint8)
+        out[:M] = tex
+        out[M:] = base
+        png = self._output_base(props, "_terrain") + ".png"
+        write_png_rgb(png, out)
+        print(f"  Imagery: {N} x {M} px texture from {', '.join(used)}; "
+              f"{coverage*100:.1f}% of the tile covered"
+              + ("" if coverage > 0.999 else " (gaps use the base color)"))
+        for e in sorted(reprojected):
+            print(f"  Imagery reprojected EPSG:{e} -> EPSG:{dem_epsg}")
+        return {"png": png, "M": M, "N": N, "pad": pad}
+
+    def export_textured_terrain(self, context, dem_obj, props, info):
+        """UV-map the (scaled, exported) terrain to the baked texture and
+        export it as a textured OBJ (and/or GLB) next to the STLs."""
+        import numpy as np
+        me = dem_obj.data
+        nv = len(me.vertices); nl = len(me.loops); npoly = len(me.polygons)
+        co = np.empty(nv * 3); me.vertices.foreach_get("co", co); co = co.reshape(nv, 3)
+        m = np.array(dem_obj.matrix_world)
+        co = co @ m[:3, :3].T + m[:3, 3]
+        vi = np.empty(nl, dtype=np.int64); me.loops.foreach_get("vertex_index", vi)
+        nrm = np.empty(npoly * 3); me.polygons.foreach_get("normal", nrm); nrm = nrm.reshape(npoly, 3)
+        totals = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_total", totals)
+        poly_of_loop = np.repeat(np.arange(npoly), totals)
+        top = (nrm @ m[:3, :3].T)[:, 2] > 0.01          # upward-facing faces get the photo
+        x0, x1 = co[:, 0].min(), co[:, 0].max()
+        y0, y1 = co[:, 1].min(), co[:, 1].max()
+        M, N, pad = info["M"], info["N"], info["pad"]
+        H = M + pad
+        u = (co[vi, 0] - x0) / (x1 - x0)
+        v = (pad + (co[vi, 1] - y0) / (y1 - y0) * M) / H
+        u = np.clip(u, 0.5 / N, 1 - 0.5 / N)
+        v = np.clip(v, (pad + 0.5) / H, 1 - 0.5 / H)
+        side = ~top[poly_of_loop]
+        u[side] = 0.5
+        v[side] = (pad / 2) / H
+        for layer in list(me.uv_layers):
+            me.uv_layers.remove(layer)
+        uvl = me.uv_layers.new(name="Imagery")
+        uvl.data.foreach_set("uv", np.column_stack([u, v]).ravel().astype(np.float32))
+
+        img = bpy.data.images.load(info["png"], check_existing=False)
+        mat = bpy.data.materials.new("Terrain_Imagery")
+        mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        tex_node = nt.nodes.new('ShaderNodeTexImage')
+        tex_node.image = img
+        tex_node.interpolation = 'Closest'
+        nt.links.new(tex_node.outputs['Color'], bsdf.inputs['Base Color'])
+        me.materials.clear()
+        me.materials.append(mat)
+
+        bpy.ops.object.select_all(action='DESELECT')
+        dem_obj.select_set(True)
+        context.view_layer.objects.active = dem_obj
+        base = self._output_base(props, "_terrain")
+        written = []
+        if props.imagery_format in ('OBJ', 'BOTH'):
+            bpy.ops.wm.obj_export(filepath=base + ".obj", export_selected_objects=True,
+                                  export_uv=True, export_normals=False, export_materials=True,
+                                  path_mode='STRIP', forward_axis='Y', up_axis='Z',
+                                  apply_modifiers=True, global_scale=1.0)
+            written += [base + ".obj", base + ".mtl", info["png"]]
+        if props.imagery_format in ('GLB', 'BOTH'):
+            bpy.ops.export_scene.gltf(filepath=base + ".glb", export_format='GLB',
+                                      use_selection=True, export_texcoords=True,
+                                      export_normals=False, export_materials='EXPORT')
+            written.append(base + ".glb")
+        print(f"  Textured terrain: {int(top.sum()):,} of {npoly:,} faces carry the photo; "
+              f"wrote {', '.join(os.path.basename(w) for w in written)}")
+        return written
+
     def _boolean_apply(self, obj, cutter, operation, label, keep_on_fail=True):
         """Apply a boolean (EXACT, then FLOAT); restore the original on failure."""
         backup = obj.data.copy()
@@ -8027,6 +8676,16 @@ class DEMPRINT_PT_MainPanel(Panel):
         
         # Text
         box = layout.box()
+        box.label(text="Satellite Texture", icon='IMAGE_DATA')
+        box.prop(props, "imagery_enabled")
+        if props.imagery_enabled:
+            box.prop(props, "imagery_folder")
+            box.prop(props, "imagery_crs")
+            box.prop(props, "imagery_resolution")
+            box.prop(props, "imagery_base_color")
+            box.prop(props, "imagery_format")
+        
+        box = layout.box()
         box.label(text="Text:", icon='FONT_DATA')
         box.prop(props, "label_mode")
         if props.label_mode == 'SIDE':
@@ -8593,7 +9252,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.3")
+    print("DEM to 3D Print STL v9.4")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")

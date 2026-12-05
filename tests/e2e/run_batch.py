@@ -22,6 +22,11 @@ p.use_trunk_base = True
 p.trunk_hollow = 'AUTO'
 p.label_mode = 'SIDE'
 p.add_north_arrow = False
+if os.environ.get('IMAGERY'):
+    p.imagery_enabled = True
+    p.imagery_folder = '/home/claude/e2e/imagery/'
+    p.imagery_resolution = int(os.environ.get('TEXRES','2048'))
+    p.imagery_format = os.environ.get('TEXFMT','OBJ')
 t=time.time()
 r = bpy.ops.demprint.batch_process()
 print("RESULT", r, f"{time.time()-t:.0f}s")
