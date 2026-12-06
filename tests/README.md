@@ -15,3 +15,8 @@ Satellite texture (v9.4):
 - `IMAGERY=1 TEXFMT=BOTH python3 e2e/run_batch.py` runs the batch with the texture on.
 - `e2e/check_tex.py` decodes the baked PNGs back to coordinates (a median error of about 0.2 m is the 8-bit color step) and confirms each OBJ has exactly the STL's coordinates.
 - The built-in projections were checked against pyproj for UTM, Colorado State Plane (m and ftUS) and Web Mercator: under 1 mm, except NAD83(HARN) UTM at about 1.2 m, because no datum shift is applied.
+
+Built-in 3MF bundling (v9.5):
+- `ROADS=1 python3 e2e/run_batch.py` adds a road shapefile (`shp/roads.shp`, EPSG:3857) so each tile gets several parts.
+- `e2e/check_3mf.py out` parses every 3MF and compares each object's triangle count and bounding box with its STL.
+- An 8.4M-triangle terrain STL bundled in about 34 s with a peak of 3 GB of memory.

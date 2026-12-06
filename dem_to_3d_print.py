@@ -2,7 +2,11 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.4 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.5 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.5): Each tile's files go in their own subfolder. 3MF bundling is
+  built in (no external script) and runs after every tile. Textured mode:
+  with a textured terrain OBJ/GLB the 3MF leaves the terrain out and is named
+  <tile>_parts.3mf. "Re-bundle Output Folder" button for existing output.
 - NEW (9.4): Satellite texture. GeoTIFF orthophotos from a folder are
   reprojected onto the tile and baked into a texture on the terrain's
   upward-facing surface; exported as <tile>_terrain.obj/.mtl/.png (or GLB)
@@ -48,7 +52,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 4, 0),
+    "version": (9, 5, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -805,6 +809,136 @@ def _geoscn_origin(scene):
         return 0.0, 0.0
 
 
+
+# ===========================================================================
+# 3MF bundling (built in since v9.5; replaces the external bundle_tile_stls.py)
+# ---------------------------------------------------------------------------
+# Each tile's STLs are packed into one .3mf in the tile's folder. Every STL
+# becomes its own object, at its exported position, so parts stay aligned and
+# can get their own filament in the slicer. Textured mode: when the tile has a
+# textured terrain (<tile>_terrain.obj or .glb), the terrain STL is left out
+# and the file is named <tile>_parts.3mf, to load next to the textured OBJ.
+# ===========================================================================
+
+BUNDLE_PART_SUFFIXES = ("terrain", "buildings", "roads", "trails", "runways", "taxiways",
+                        "fence", "water", "road_labels", "label")
+
+
+def _bundle_pattern():
+    import re
+    alt = "|".join(re.escape(p) for p in BUNDLE_PART_SUFFIXES)
+    return re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})\.stl$", re.IGNORECASE)
+
+
+def _read_stl_indexed(path):
+    """Read an STL into (vertices float32 Nx3, triangles int Mx3), sharing
+    identical vertices so the 3MF isn't three times larger than needed."""
+    import numpy as np
+    import struct
+    import re
+    with open(path, "rb") as f:
+        data = f.read()
+    v = None
+    if len(data) >= 84:
+        n = struct.unpack("<I", data[80:84])[0]
+        if len(data) >= 84 + 50 * n and n > 0:
+            rec = np.frombuffer(data, dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)),
+                                                      ("a", "<u2")]), count=n, offset=84)
+            v = np.ascontiguousarray(rec["v"].reshape(-1, 3))
+    if v is None:   # ASCII STL
+        nums = re.findall(rb"vertex\s+(\S+)\s+(\S+)\s+(\S+)", data)
+        if not nums:
+            raise ValueError(f"no triangles in {os.path.basename(path)}")
+        v = np.array(nums, dtype=np.float32)
+    key = v.view(np.dtype((np.void, 12))).ravel()
+    _u, first, inv = np.unique(key, return_index=True, return_inverse=True)
+    return v[first], inv.reshape(-1, 3).astype(np.int64)
+
+
+def _write_3mf(path, parts):
+    """Write parts [(name, verts, tris), ...] as separate objects in a 3MF."""
+    import zipfile
+    content_types = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+                     '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+                     '  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+                     '</Types>\n')
+    rels = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            '  <Relationship Target="/3D/3dmodel.model" Id="rel-1" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+            '</Relationships>\n')
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        with zf.open("3D/3dmodel.model", "w", force_zip64=True) as f:
+            w = lambda s: f.write(s.encode("utf-8"))
+            w('<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<model unit="millimeter" xml:lang="en-US" '
+              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+              ' <resources>\n')
+            for oid, (name, verts, tris) in enumerate(parts, start=1):
+                w(f'  <object id="{oid}" type="model" name="{name}">\n   <mesh>\n    <vertices>\n')
+                vl = verts.tolist()
+                for i in range(0, len(vl), 100000):
+                    w("".join('<vertex x="%.7g" y="%.7g" z="%.7g"/>\n' % tuple(r)
+                              for r in vl[i:i + 100000]))
+                w('    </vertices>\n    <triangles>\n')
+                tl = tris.tolist()
+                for i in range(0, len(tl), 100000):
+                    w("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % tuple(r)
+                              for r in tl[i:i + 100000]))
+                w('    </triangles>\n   </mesh>\n  </object>\n')
+            w(' </resources>\n <build>\n')
+            for oid in range(1, len(parts) + 1):
+                w(f'  <item objectid="{oid}"/>\n')
+            w(' </build>\n</model>\n')
+    os.replace(tmp, path)
+
+
+def bundle_folder(folder, only_tile=None):
+    """Bundle every tile found in `folder` (or just `only_tile`).
+
+    Returns a list of written .3mf paths.
+    """
+    pat = _bundle_pattern()
+    groups = {}
+    for name in sorted(os.listdir(folder)):
+        m = pat.match(name)
+        if not m:
+            continue
+        tile = m.group("tile")
+        if only_tile and tile != only_tile:
+            continue
+        groups.setdefault(tile, []).append((m.group("part").lower(), os.path.join(folder, name)))
+    written = []
+    for tile, parts in sorted(groups.items()):
+        textured = any(os.path.exists(os.path.join(folder, f"{tile}_terrain{ext}"))
+                       for ext in (".obj", ".glb"))
+        if textured:
+            parts = [p for p in parts if p[0] != "terrain"]
+        if not parts:
+            print(f"  3MF: {tile} has only a textured terrain; nothing to bundle")
+            continue
+        parts.sort(key=lambda p: (0 if p[0] == "terrain" else 1, p[0]))
+        out = os.path.join(folder, f"{tile}_parts.3mf" if textured else f"{tile}.3mf")
+        stale = os.path.join(folder, f"{tile}.3mf" if textured else f"{tile}_parts.3mf")
+        t0 = time.time()
+        loaded = []
+        for part, path in parts:
+            v, t = _read_stl_indexed(path)
+            loaded.append((part, v, t))
+        _write_3mf(out, loaded)
+        if os.path.exists(stale):
+            os.remove(stale)
+        print(f"  3MF: {os.path.basename(out)} ({', '.join(p for p, *_ in loaded)}) "
+              f"{os.path.getsize(out) / 1e6:.1f} MB in {time.time() - t0:.1f}s"
+              + ("  [textured: terrain is the OBJ]" if textured else ""))
+        written.append(out)
+    return written
+
+
 class DEMPrintProperties(PropertyGroup):
     """Properties for DEM processing"""
     
@@ -1510,7 +1644,22 @@ class DEMPrintProperties(PropertyGroup):
         subtype='DIR_PATH'
     )
     
-    # Post-batch STL bundler
+    output_tile_folders: BoolProperty(
+        name="Folder per Tile",
+        description="Write each tile's files into its own subfolder (named after the DEM) "
+                    "inside the output folder",
+        default=True
+    )
+    
+    bundle_3mf: BoolProperty(
+        name="Bundle 3MF",
+        description="After each tile is exported, pack its STLs into one .3mf (each STL a "
+                    "separate object). With a textured terrain, the terrain is left out and "
+                    "the file is named <tile>_parts.3mf, to load next to the textured OBJ",
+        default=True
+    )
+    
+    # Pre-9.5 external bundler settings (no longer used; kept so old .blend files load)
     run_bundler_after_batch: BoolProperty(
         name="Auto-bundle STLs to 3MF after batch",
         description="After batch processing completes, run an external Python script that "
@@ -1603,7 +1752,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.4")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.5")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -2150,6 +2299,15 @@ class DEMPRINT_OT_Process(Operator):
                         print(f"  Imagery: textured export failed ({e})")
                 else:
                     print("  Imagery: terrain was split into several bodies; textured export skipped")
+            
+            # Pack this tile's STLs into a 3MF
+            if props.bundle_3mf:
+                try:
+                    bundle_folder(self._tile_dir(props),
+                                  only_tile=os.path.splitext(os.path.basename(props.dem_file))[0])
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    print(f"  3MF bundling failed: {e}")
             
             elapsed_time = time.time() - start_time
             
@@ -7903,11 +8061,19 @@ class DEMPRINT_OT_Process(Operator):
         print(f"  Label '{text}' inlaid in south wall ({h_txt/k:.1f} mm tall)")
         return label_obj
     
+    def _tile_dir(self, props):
+        """Folder this tile's files go into (created if needed)."""
+        name = os.path.splitext(os.path.basename(props.dem_file))[0]
+        root = bpy.path.abspath(props.output_path) if props.output_path else ""
+        if not (root and os.path.isdir(root)):
+            root = os.path.dirname(props.dem_file)
+        folder = os.path.join(root, name) if props.output_tile_folders else root
+        os.makedirs(folder, exist_ok=True)
+        return folder
+
     def _output_base(self, props, suffix):
         name = os.path.splitext(os.path.basename(props.dem_file))[0]
-        folder = props.output_path if (props.output_path and os.path.isdir(props.output_path)) \
-            else os.path.dirname(props.dem_file)
-        return os.path.join(folder, f"{name}{suffix}")
+        return os.path.join(self._tile_dir(props), f"{name}{suffix}")
 
     def bake_imagery_texture(self, context, dem_obj, props):
         """Render the satellite imagery for this tile into a PNG texture.
@@ -8322,12 +8488,7 @@ class DEMPRINT_OT_Process(Operator):
     
     def export_stl(self, obj, props, suffix=""):
         """Export to STL"""
-        filename = os.path.splitext(os.path.basename(props.dem_file))[0]
-        
-        if props.output_path and os.path.isdir(props.output_path):
-            output = os.path.join(props.output_path, f"{filename}{suffix}.stl")
-        else:
-            output = os.path.join(os.path.dirname(props.dem_file), f"{filename}{suffix}.stl")
+        output = self._output_base(props, suffix) + ".stl"
         
         bpy.context.view_layer.objects.active = obj
         bpy.ops.object.select_all(action='DESELECT')
@@ -8533,82 +8694,28 @@ class DEMPRINT_OT_BatchProcess(Operator):
             print(f"Total time: {int(batch_elapsed // 3600)}h {int((batch_elapsed % 3600) // 60)}m")
         print("="*70 + "\n")
         
-        # Post-batch 3MF bundler: group each tile's STLs into a single .3mf for
-        # slicer import. Runs only if the user has enabled it AND provided a path
-        # to the bundler script. We invoke via subprocess against the Blender
-        # Python interpreter so there's no dependency on the system Python being
-        # on PATH. The bundler script itself uses only stdlib, so any Python 3.7+
-        # works.
-        if props.run_bundler_after_batch and successful > 0:
-            script_path = bpy.path.abspath(props.bundler_script_path).strip()
-            if not script_path:
-                print("Bundler enabled but no script path configured — skipping.")
-            elif not os.path.isfile(script_path):
-                print(f"Bundler script not found at: {script_path} — skipping.")
-                self.report({'WARNING'}, f"Bundler script not found: {script_path}")
-            else:
-                # Figure out input folder: where the STLs just got written.
-                # Use the user-configured output path, falling back to each DEM's
-                # own folder (matches how export_stl picks the location).
-                stl_folder = bpy.path.abspath(props.output_path).strip()
-                if not stl_folder:
-                    # Fall back: use the folder of the first DEM file
-                    if dem_files:
-                        stl_folder = os.path.dirname(dem_files[0])
-                
-                bundle_out = bpy.path.abspath(props.bundler_output_path).strip()
-                
-                print("\n" + "="*70)
-                print("RUNNING STL BUNDLER")
-                print("="*70)
-                print(f"Script: {script_path}")
-                print(f"STL folder: {stl_folder}")
-                if bundle_out:
-                    print(f"3MF folder: {bundle_out}")
-                else:
-                    print(f"3MF folder: {stl_folder}/bundled (default)")
-                
-                try:
-                    import subprocess
-                    import sys
-                    
-                    cmd = [sys.executable, script_path, "--input", stl_folder]
-                    if bundle_out:
-                        cmd += ["--output", bundle_out]
-                    
-                    # capture_output so we can log the bundler's output inline.
-                    # The bundler is fast even for large batches (limited by disk
-                    # write speed, not computation) so a 60-second timeout is
-                    # plenty for most cases.
-                    result = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=600,
-                    )
-                    if result.stdout:
-                        print(result.stdout.rstrip())
-                    if result.stderr:
-                        print("BUNDLER STDERR:")
-                        print(result.stderr.rstrip())
-                    
-                    if result.returncode == 0:
-                        self.report({'INFO'}, "Batch + 3MF bundling complete")
-                    else:
-                        print(f"Bundler exited with code {result.returncode}")
-                        self.report({'WARNING'}, 
-                                    f"Bundler returned code {result.returncode} — check console")
-                except subprocess.TimeoutExpired:
-                    print("Bundler timed out after 10 minutes")
-                    self.report({'WARNING'}, "Bundler timed out — check console")
-                except Exception as e:
-                    print(f"Bundler failed with exception: {e}")
-                    self.report({'WARNING'}, f"Bundler error: {e}")
-                
-                print("="*70 + "\n")
-        
         self.report({'INFO'}, f"Batch complete: {successful} successful, {failed} failed")
         
+        return {'FINISHED'}
+
+
+class DEMPRINT_OT_BundleOutput(Operator):
+    """Pack the STLs in the output folder (and its tile subfolders) into 3MF files"""
+    bl_idname = "demprint.bundle_output"
+    bl_label = "Re-bundle Output Folder"
+
+    def execute(self, context):
+        props = context.scene.dem_print_props
+        root = bpy.path.abspath(props.output_path) if props.output_path else ""
+        if not (root and os.path.isdir(root)):
+            self.report({'ERROR'}, "Set an Output folder first")
+            return {'CANCELLED'}
+        folders = [root] + [os.path.join(root, d) for d in sorted(os.listdir(root))
+                            if os.path.isdir(os.path.join(root, d))]
+        written = []
+        for folder in folders:
+            written += bundle_folder(folder)
+        self.report({'INFO'}, f"Wrote {len(written)} 3MF file(s)")
         return {'FINISHED'}
 
 
@@ -8629,6 +8736,8 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "dem_file", text="DEM")
         box.prop(props, "raster_crs", text="CRS (e.g. EPSG:4414)")
         box.prop(props, "output_path", text="Output")
+        box.prop(props, "output_tile_folders")
+        box.prop(props, "bundle_3mf")
         
         # Print size
         box = layout.box()
@@ -8891,14 +9000,11 @@ class DEMPRINT_PT_MainPanel(Panel):
         else:
             box.label(text="Select folder to batch process", icon='INFO')
         
-        # Post-batch 3MF bundler
+        # Re-bundle existing output (e.g. after changing parts by hand)
         sub_box = box.box()
-        sub_box.label(text="Post-batch bundling:", icon='PACKAGE')
-        sub_box.prop(props, "run_bundler_after_batch")
-        if props.run_bundler_after_batch:
-            sub_box.prop(props, "bundler_script_path", text="Script")
-            sub_box.prop(props, "bundler_output_path", text="3MF Folder")
-            sub_box.label(text="Groups each tile's STLs into one .3mf", icon='INFO')
+        sub_box.label(text="3MF bundles:", icon='PACKAGE')
+        sub_box.operator("demprint.bundle_output", icon='FILE_REFRESH',
+                         text="Re-bundle Output Folder")
 
 
 class DEMPRINT_OT_DiagnoseBuildings(Operator):
@@ -9242,6 +9348,7 @@ classes = (
     DEMPrintProperties,
     DEMPRINT_OT_Process,
     DEMPRINT_OT_BatchProcess,
+    DEMPRINT_OT_BundleOutput,
     DEMPRINT_OT_DiagnoseBuildings,
     DEMPRINT_OT_DiagnoseCityJSON,
     DEMPRINT_PT_MainPanel,
@@ -9252,7 +9359,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.4")
+    print("DEM to 3D Print STL v9.5")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
