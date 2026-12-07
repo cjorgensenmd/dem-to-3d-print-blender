@@ -69,7 +69,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 8, 0),
+    "version": (9, 9, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -868,9 +868,9 @@ def _bundle_pattern():
     return re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})\.stl$", re.IGNORECASE)
 
 
-def _read_stl_indexed(path):
-    """Read an STL into (vertices float32 Nx3, triangles int Mx3), sharing
-    identical vertices so the 3MF isn't three times larger than needed."""
+def _read_stl_corners(path):
+    """Read an STL (binary or ASCII) into a float32 array of triangle
+    corners, shape (3 * triangles, 3)."""
     import numpy as np
     import struct
     import re
@@ -888,6 +888,14 @@ def _read_stl_indexed(path):
         if not nums:
             raise ValueError(f"no triangles in {os.path.basename(path)}")
         v = np.array(nums, dtype=np.float32)
+    return v
+
+
+def _read_stl_indexed(path):
+    """Read an STL into (vertices float32 Nx3, triangles int Mx3), sharing
+    identical vertices so the 3MF isn't three times larger than needed."""
+    import numpy as np
+    v = _read_stl_corners(path)
     key = v.view(np.dtype((np.void, 12))).ravel()
     _u, first, inv = np.unique(key, return_index=True, return_inverse=True)
     return v[first], inv.reshape(-1, 3).astype(np.int64)
@@ -975,6 +983,347 @@ def bundle_folder(folder, only_tile=None):
               + ("  [textured: terrain is the OBJ]" if textured else ""))
         written.append(out)
     return written
+
+
+# ---------------------------------------------------------------------------
+# Batch result preview
+# ---------------------------------------------------------------------------
+IMAGERY_PAD = 16          # rows of base colour under the photo in baked textures
+PREVIEW_COLLECTION = "DEM Batch Result"
+PREVIEW_COLORS = {
+    "terrain": (0.1, 0.3, 0.1), "buildings": (0.7, 0.1, 0.1), "roads": (0.05, 0.05, 0.05),
+    "trails": (0.4, 0.25, 0.1), "runways": (0.2, 0.2, 0.2), "taxiways": (0.4, 0.4, 0.4),
+    "fence": (0.6, 0.6, 0.65), "water": (0.1, 0.3, 0.8), "road_labels": (1.0, 1.0, 1.0),
+    "label": (0.95, 0.95, 0.95),
+}
+
+
+def _tile_output_files(root, stems=None):
+    """Find exported parts under `root` (and one level of tile folders).
+
+    Returns {tile: [(part, path), ...]}. A textured terrain (OBJ, else GLB)
+    replaces the terrain STL so the preview shows the photo.
+    """
+    import re
+    alt = "|".join(re.escape(p) for p in BUNDLE_PART_SUFFIXES)
+    pat = re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})(?:_\d+)?\.(?P<ext>stl|obj|glb)$",
+                     re.IGNORECASE)
+    folders = [root] + [os.path.join(root, d) for d in sorted(os.listdir(root))
+                        if os.path.isdir(os.path.join(root, d))]
+    tiles = {}
+    for folder in folders:
+        for name in sorted(os.listdir(folder)):
+            m = pat.match(name)
+            if not m:
+                continue
+            tile, part, ext = m.group("tile"), m.group("part").lower(), m.group("ext").lower()
+            if stems is not None and tile not in stems:
+                continue
+            tiles.setdefault(tile, {}).setdefault(part, []).append((ext, os.path.join(folder, name)))
+    out = {}
+    for tile, parts in tiles.items():
+        items = []
+        for part, files in sorted(parts.items(), key=lambda kv: (kv[0] != "terrain", kv[0])):
+            if part == "terrain":
+                tex = [f for f in files if f[0] == "obj"] or [f for f in files if f[0] == "glb"]
+                if tex:
+                    items.append((part, tex[0][1]))
+                    continue
+            items += [(part, path) for ext, path in files if ext == "stl"]
+        if items:
+            out[tile] = items
+    return out
+
+
+def _cluster_simplify(V, T, target):
+    """Simplify a triangle mesh to roughly `target` triangles by vertex
+    clustering on a uniform 3D grid. Cheap in time and memory, unlike
+    Blender's Decimate modifier, which needs several GB for a tile with
+    millions of triangles. Good enough for a viewport preview; not for
+    printing."""
+    import numpy as np
+    if len(T) <= target:
+        return V, T
+    lo = V.min(axis=0)
+    ext = np.maximum(V.max(axis=0) - lo, 1e-6)
+    # About two triangles per grid cell on the top surface
+    c = math.sqrt(ext[0] * ext[1] / max(target / 2.0, 1.0))
+    for _attempt in range(4):
+        q = np.floor((V - lo) / c).astype(np.int64)
+        dims = q.max(axis=0) + 1
+        key = (q[:, 0] * dims[1] + q[:, 1]) * dims[2] + q[:, 2]
+        del q
+        _uk, inv = np.unique(key, return_inverse=True)
+        del key
+        inv = inv.ravel()
+        cnt = np.bincount(inv).astype(np.float64)
+        P = np.column_stack([np.bincount(inv, weights=V[:, k]) / cnt for k in range(3)])
+        T2 = inv[T]
+        keep = (T2[:, 0] != T2[:, 1]) & (T2[:, 1] != T2[:, 2]) & (T2[:, 0] != T2[:, 2])
+        T2 = T2[keep]
+        srt = np.ascontiguousarray(np.sort(T2, axis=1))
+        _u, first = np.unique(srt.view(np.dtype((np.void, srt.dtype.itemsize * 3))).ravel(),
+                              return_index=True)
+        T2 = T2[np.sort(first)]
+        if len(T2) <= 1.3 * target:
+            break
+        c *= math.sqrt(len(T2) / target)
+    used = np.unique(T2)
+    remap = np.full(len(P), -1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    return P[used].astype(np.float32), remap[T2]
+
+
+def _mesh_from_arrays(name, V, T):
+    """Build a Blender mesh from vertices (N,3) and triangles (M,3)."""
+    import numpy as np
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", np.asarray(V, dtype=np.float32).ravel())
+    me.loops.add(T.size)
+    me.loops.foreach_set("vertex_index", np.asarray(T, dtype=np.int32).ravel())
+    me.polygons.add(len(T))
+    me.polygons.foreach_set("loop_start", np.arange(0, T.size, 3, dtype=np.int32))
+    try:    # read-only (derived from loop_start) in Blender 4.0+
+        me.polygons.foreach_set("loop_total", np.full(len(T), 3, dtype=np.int32))
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+    me.update(calc_edges=True)
+    return me
+
+
+def _mesh_arrays_from_object(obj):
+    """World-space vertices and fan-triangulated faces of a mesh object."""
+    import numpy as np
+    me = obj.data
+    nv, nl, npoly = len(me.vertices), len(me.loops), len(me.polygons)
+    co = np.empty(nv * 3, dtype=np.float32); me.vertices.foreach_get("co", co)
+    co = co.reshape(nv, 3).astype(np.float64)
+    m = np.array(obj.matrix_world)
+    co = (co @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
+    vi = np.empty(nl, dtype=np.int64); me.loops.foreach_get("vertex_index", vi)
+    ls = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_start", ls)
+    lt = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_total", lt)
+    ntri = np.maximum(lt - 2, 0)
+    poly = np.repeat(np.arange(npoly), ntri)
+    k = np.arange(len(poly)) - np.repeat(np.cumsum(ntri) - ntri, ntri) + 1
+    s0 = ls[poly]
+    T = np.column_stack([vi[s0], vi[s0 + k], vi[s0 + k + 1]])
+    return co, T
+
+
+def _png_size(path):
+    import struct
+    with open(path, "rb") as f:
+        head = f.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    w, h = struct.unpack(">II", head[16:24])
+    return w, h
+
+
+def _preview_imagery_uvs(me, x_bounds, y_bounds, img_w, img_h):
+    """Same mapping export_textured_terrain() uses: photo on faces that point
+    up, base-colour strip on sides and underside."""
+    import numpy as np
+    nv, nl, npoly = len(me.vertices), len(me.loops), len(me.polygons)
+    co = np.empty(nv * 3); me.vertices.foreach_get("co", co); co = co.reshape(nv, 3)
+    vi = np.empty(nl, dtype=np.int64); me.loops.foreach_get("vertex_index", vi)
+    nrm = np.empty(npoly * 3); me.polygons.foreach_get("normal", nrm); nrm = nrm.reshape(npoly, 3)
+    totals = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_total", totals)
+    top = np.repeat(nrm[:, 2] > 0.01, totals)
+    (x0, x1), (y0, y1) = x_bounds, y_bounds
+    pad = IMAGERY_PAD
+    N, H = img_w, img_h
+    M = H - pad
+    u = np.clip((co[vi, 0] - x0) / (x1 - x0), 0.5 / N, 1 - 0.5 / N)
+    v = np.clip((pad + (co[vi, 1] - y0) / (y1 - y0) * M) / H, (pad + 0.5) / H, 1 - 0.5 / H)
+    u[~top] = 0.5
+    v[~top] = (pad / 2) / H
+    uvl = me.uv_layers.new(name="Imagery")
+    uvl.data.foreach_set("uv", np.column_stack([u, v]).ravel().astype(np.float32))
+
+
+def _preview_material(part):
+    name = f"Preview_{part}"
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name)
+        col = PREVIEW_COLORS.get(part, (0.5, 0.5, 0.5))
+        mat.use_nodes = True
+        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        if bsdf:
+            bsdf.inputs["Base Color"].default_value = (*col, 1.0)
+        mat.diffuse_color = (*col, 1.0)
+    return mat
+
+
+def _import_with_blender(path):
+    """Import an OBJ/GLB/STL with Blender's importer; returns the new mesh objects."""
+    before = set(bpy.data.objects)
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".obj":
+        bpy.ops.wm.obj_import(filepath=path, forward_axis='Y', up_axis='Z')
+    elif ext == ".glb":
+        bpy.ops.import_scene.gltf(filepath=path)
+    else:
+        bpy.ops.wm.stl_import(filepath=path)
+    return [o for o in bpy.data.objects if o not in before and o.type == 'MESH']
+
+
+def clear_batch_preview():
+    """Remove a previous batch preview and free its meshes."""
+    root = bpy.data.collections.get(PREVIEW_COLLECTION)
+    if root is None:
+        return
+    for coll in list(root.children_recursive) + [root]:
+        for obj in list(coll.objects):
+            me = obj.data if obj.type == 'MESH' else None
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if me is not None and me.users == 0:
+                bpy.data.meshes.remove(me)
+    for coll in list(root.children_recursive):
+        bpy.data.collections.remove(coll)
+    bpy.data.collections.remove(root)
+    for img in list(bpy.data.images):
+        if img.users == 0 and img.get("dem_batch_preview"):
+            bpy.data.images.remove(img)
+
+
+def show_batch_preview(context, root, stems=None, detail='PREVIEW', target_tris=200000):
+    """Load the exported tiles from `root` side by side in one collection.
+
+    detail='PREVIEW' simplifies each terrain to about `target_tris`
+    triangles (roads, labels and other parts load as exported);
+    detail='FULL' loads everything at full resolution.
+    Tiles keep the positions they were exported at, so they sit next to
+    each other the way they do on the board.
+    Returns (tiles shown, total triangles).
+    """
+    import numpy as np
+    t0 = time.time()
+    clear_batch_preview()
+    tiles = _tile_output_files(root, stems)
+    if not tiles:
+        return 0, 0
+    top = bpy.data.collections.new(PREVIEW_COLLECTION)
+    context.scene.collection.children.link(top)
+    total = 0
+    textured_any = False
+    for tile, parts in sorted(tiles.items()):
+        tcoll = bpy.data.collections.new(tile)
+        top.children.link(tcoll)
+        for part, path in parts:
+            ext = os.path.splitext(path)[1].lower()
+            label = f"{tile}_{part}"
+            try:
+                if ext == ".stl" and (detail == 'FULL' or part != "terrain"):
+                    V = _read_stl_corners(path)
+                    T = np.arange(len(V), dtype=np.int64).reshape(-1, 3)
+                    if detail == 'FULL' or len(T) < 50000:
+                        # weld identical corners so shading is smooth
+                        key = V.view(np.dtype((np.void, 12))).ravel()
+                        _u, first, inv = np.unique(key, return_index=True, return_inverse=True)
+                        V, T = V[first], inv.reshape(-1, 3)
+                    me = _mesh_from_arrays(label, V, T)
+                    mat = _preview_material(part)
+                elif ext == ".stl":
+                    V = _read_stl_corners(path)
+                    T = np.arange(len(V), dtype=np.int64).reshape(-1, 3)
+                    V, T = _cluster_simplify(V, T, target_tris)
+                    me = _mesh_from_arrays(label, V, T)
+                    mat = _preview_material(part)
+                else:
+                    objs = _import_with_blender(path)
+                    if not objs:
+                        continue
+                    src = objs[0]
+                    mat = src.data.materials[0] if src.data.materials else _preview_material(part)
+                    if ext in (".obj", ".glb") and detail == 'PREVIEW':
+                        V, T = _mesh_arrays_from_object(src)
+                        xb = (float(V[:, 0].min()), float(V[:, 0].max()))
+                        yb = (float(V[:, 1].min()), float(V[:, 1].max()))
+                        for o in objs:
+                            m_ = o.data
+                            bpy.data.objects.remove(o, do_unlink=True)
+                            if m_.users == 0:
+                                bpy.data.meshes.remove(m_)
+                        V, T = _cluster_simplify(V, T, target_tris)
+                        me = _mesh_from_arrays(label, V, T)
+                        png = os.path.splitext(path)[0] + ".png"
+                        size = _png_size(png) if os.path.exists(png) else None
+                        if size:
+                            _preview_imagery_uvs(me, xb, yb, *size)
+                    else:
+                        for o in objs:
+                            for c in list(o.users_collection):
+                                c.objects.unlink(o)
+                            tcoll.objects.link(o)
+                            o.name = label
+                            total += len(o.data.polygons)
+                        if ext in (".obj", ".glb"):
+                            textured_any = True
+                        continue
+                    if ext in (".obj", ".glb"):
+                        textured_any = True
+                        if mat is not None and mat.node_tree:
+                            for n in mat.node_tree.nodes:
+                                if n.type == 'TEX_IMAGE' and n.image:
+                                    n.image["dem_batch_preview"] = True
+                me.materials.append(mat)
+                obj = bpy.data.objects.new(label, me)
+                tcoll.objects.link(obj)
+                total += len(T)
+            except Exception as e:
+                print(f"  Preview: could not load {os.path.basename(path)}: {e}")
+    # Point the 3D views at the result
+    screen = getattr(context, "screen", None)
+    if screen:
+        for area in screen.areas:
+            if area.type != 'VIEW_3D':
+                continue
+            shading = area.spaces.active.shading
+            if textured_any and shading.type == 'SOLID' and shading.color_type == 'MATERIAL':
+                shading.color_type = 'TEXTURE'
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            if region is None:
+                continue
+            try:
+                for o in context.view_layer.objects:
+                    o.select_set(False)
+                with context.temp_override(area=area, region=region):
+                    bpy.ops.view3d.view_all(center=False)
+            except Exception:
+                pass
+    print(f"  Batch preview: {len(tiles)} tile(s), {total:,} triangles "
+          f"({'full detail' if detail == 'FULL' else 'simplified terrain'}) "
+          f"in {time.time() - t0:.1f}s")
+    return len(tiles), total
+
+
+_TRACKED_ID_TYPES = ("meshes", "curves", "materials", "images", "textures")
+
+
+def _snapshot_ids():
+    return {k: {i.as_pointer() for i in getattr(bpy.data, k)} for k in _TRACKED_ID_TYPES}
+
+
+def _free_new_orphans(snapshot):
+    """Remove data blocks created since `snapshot` that nothing uses any more.
+
+    Deleting an object leaves its mesh behind in memory until the file is
+    saved and reopened, so without this a batch holds on to every tile it
+    has processed.
+    """
+    freed = 0
+    for _pass in range(3):
+        for k in _TRACKED_ID_TYPES:
+            coll = getattr(bpy.data, k)
+            for idb in list(coll):
+                if idb.users == 0 and idb.as_pointer() not in snapshot[k]:
+                    coll.remove(idb)
+                    freed += 1
+    return freed
 
 
 # ===========================================================================
@@ -1921,6 +2270,30 @@ class DEMPrintProperties(PropertyGroup):
         name="Include Subfolders",
         description="Search for DEM files in subfolders too",
         default=False
+    )
+
+    batch_show_result: EnumProperty(
+        name="Show Batch When Done",
+        description="After a batch, load the exported tiles side by side in a "
+                    "'DEM Batch Result' collection",
+        items=[
+            ('PREVIEW', "Preview", "Simplified terrain, light on memory (recommended for "
+                                   "big batches)"),
+            ('FULL', "Full Detail", "Every tile at full print resolution. Needs a lot of "
+                                    "memory for big batches"),
+            ('NONE', "Don't Show", "Leave the scene empty, as before"),
+        ],
+        default='PREVIEW'
+    )
+
+    batch_preview_triangles: IntProperty(
+        name="Preview Triangles per Tile",
+        description="Terrain detail for the batch preview. 200,000 per tile keeps a "
+                    "25-tile batch around 5 million triangles in the viewport",
+        default=200000,
+        min=20000,
+        max=2000000,
+        step=10000
     )
 
 
@@ -8560,7 +8933,7 @@ class DEMPRINT_OT_Process(Operator):
 
         N = int(props.imagery_resolution)
         M = max(16, int(round(N * (y1 - y0) / (x1 - x0))))
-        pad = 16
+        pad = IMAGERY_PAD
         base = np.array([round(c * 255) for c in props.imagery_base_color[:3]], dtype=np.uint8)
         tex = np.empty((M, N, 3), dtype=np.uint8)
         filled = np.zeros((M, N), dtype=bool)
@@ -9103,8 +9476,10 @@ class DEMPRINT_OT_BatchProcess(Operator):
         
         # Store original DEM file setting
         original_dem = props.dem_file
+        clear_batch_preview()
         
         successful = 0
+        done_stems = set()
         failed = 0
         batch_start = time.time()
         
@@ -9119,12 +9494,14 @@ class DEMPRINT_OT_BatchProcess(Operator):
             # Clear existing objects
             bpy.ops.object.select_all(action='SELECT')
             bpy.ops.object.delete(use_global=False)
+            snapshot = _snapshot_ids()
             
             # Process this DEM (building_shapefile stays the same for all tiles)
             try:
                 result = bpy.ops.demprint.process()
                 if result == {'FINISHED'}:
                     successful += 1
+                    done_stems.add(os.path.splitext(os.path.basename(dem_path))[0])
                 else:
                     failed += 1
                     print(f"  FAILED: {dem_path}")
@@ -9132,9 +9509,12 @@ class DEMPRINT_OT_BatchProcess(Operator):
                 failed += 1
                 print(f"  ERROR: {e}")
             
-            # Clear scene for next file
+            # Clear scene for next file, and free the tile's meshes, images
+            # and materials (deleting objects alone keeps them in memory)
             bpy.ops.object.select_all(action='SELECT')
             bpy.ops.object.delete(use_global=False)
+            freed = _free_new_orphans(snapshot)
+            print(f"  Freed {freed} data blocks from this tile")
         
         # Restore original setting
         props.dem_file = original_dem
@@ -9157,8 +9537,41 @@ class DEMPRINT_OT_BatchProcess(Operator):
             print(f"Total time: {int(batch_elapsed // 3600)}h {int((batch_elapsed % 3600) // 60)}m")
         print("="*70 + "\n")
         
+        if props.batch_show_result != 'NONE' and done_stems:
+            root = bpy.path.abspath(props.output_path) if props.output_path else ""
+            roots = [root] if root and os.path.isdir(root) else \
+                sorted({os.path.dirname(d) for d in dem_files})
+            for r in roots:
+                try:
+                    show_batch_preview(context, r, done_stems, props.batch_show_result,
+                                       props.batch_preview_triangles)
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    print(f"  Batch preview failed: {e}")
+        
         self.report({'INFO'}, f"Batch complete: {successful} successful, {failed} failed")
         
+        return {'FINISHED'}
+
+
+class DEMPRINT_OT_ShowOutput(Operator):
+    """Load every tile in the output folder side by side (simplified or full detail,
+    per Show Batch When Done)"""
+    bl_idname = "demprint.show_output"
+    bl_label = "Show Output Folder"
+
+    def execute(self, context):
+        props = context.scene.dem_print_props
+        root = bpy.path.abspath(props.output_path) if props.output_path else ""
+        if not (root and os.path.isdir(root)):
+            self.report({'ERROR'}, "Set an Output folder first")
+            return {'CANCELLED'}
+        detail = props.batch_show_result if props.batch_show_result != 'NONE' else 'PREVIEW'
+        n, tris = show_batch_preview(context, root, None, detail, props.batch_preview_triangles)
+        if not n:
+            self.report({'WARNING'}, "No exported tiles found in the output folder")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Showing {n} tile(s), {tris:,} triangles")
         return {'FINISHED'}
 
 
@@ -9446,6 +9859,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.label(text="Batch Processing:", icon='FILE_FOLDER')
         box.prop(props, "batch_folder", text="DEM Folder")
         box.prop(props, "batch_recursive")
+        box.prop(props, "batch_show_result")
+        if props.batch_show_result == 'PREVIEW':
+            box.prop(props, "batch_preview_triangles")
         
         if props.add_buildings and props.building_shapefile:
             box.label(text=f"Buildings: {os.path.basename(props.building_shapefile)}", icon='HOME')
@@ -9472,9 +9888,11 @@ class DEMPRINT_PT_MainPanel(Panel):
         
         # Re-bundle existing output (e.g. after changing parts by hand)
         sub_box = box.box()
-        sub_box.label(text="3MF bundles:", icon='PACKAGE')
+        sub_box.label(text="Output folder:", icon='PACKAGE')
         sub_box.operator("demprint.bundle_output", icon='FILE_REFRESH',
                          text="Re-bundle Output Folder")
+        sub_box.operator("demprint.show_output", icon='HIDE_OFF',
+                         text="Show Output Folder")
 
 
 class DEMPRINT_OT_DiagnoseBuildings(Operator):
@@ -9819,6 +10237,7 @@ classes = (
     DEMPRINT_OT_Process,
     DEMPRINT_OT_BatchProcess,
     DEMPRINT_OT_BundleOutput,
+    DEMPRINT_OT_ShowOutput,
     DEMPRINT_OT_DiagnoseBuildings,
     DEMPRINT_OT_DiagnoseCityJSON,
     DEMPRINT_PT_MainPanel,
