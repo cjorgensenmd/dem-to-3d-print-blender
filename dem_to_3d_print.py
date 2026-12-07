@@ -69,7 +69,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 9, 1),
+    "version": (9, 9, 2),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -1111,23 +1111,23 @@ def _mesh_from_arrays(name, V, T):
 
 
 def _mesh_arrays_from_object(obj):
-    """World-space vertices and fan-triangulated faces of a mesh object."""
+    """World-space vertices and triangles of a mesh object.
+
+    Uses Blender's own triangulation (loop triangles), which handles the
+    concave n-gons an OBJ can contain, such as a flat bottom wrapped around
+    cell openings. A simple fan would bridge the openings."""
     import numpy as np
     me = obj.data
-    nv, nl, npoly = len(me.vertices), len(me.loops), len(me.polygons)
+    nv = len(me.vertices)
     co = np.empty(nv * 3, dtype=np.float32); me.vertices.foreach_get("co", co)
     co = co.reshape(nv, 3).astype(np.float64)
     m = np.array(obj.matrix_world)
     co = (co @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
-    vi = np.empty(nl, dtype=np.int64); me.loops.foreach_get("vertex_index", vi)
-    ls = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_start", ls)
-    lt = np.empty(npoly, dtype=np.int64); me.polygons.foreach_get("loop_total", lt)
-    ntri = np.maximum(lt - 2, 0)
-    poly = np.repeat(np.arange(npoly), ntri)
-    k = np.arange(len(poly)) - np.repeat(np.cumsum(ntri) - ntri, ntri) + 1
-    s0 = ls[poly]
-    T = np.column_stack([vi[s0], vi[s0 + k], vi[s0 + k + 1]])
-    return co, T
+    me.calc_loop_triangles()
+    nt = len(me.loop_triangles)
+    T = np.empty(nt * 3, dtype=np.int64)
+    me.loop_triangles.foreach_get("vertices", T)
+    return co, T.reshape(nt, 3)
 
 
 def _png_size(path):
