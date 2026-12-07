@@ -69,7 +69,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 9, 0),
+    "version": (9, 9, 1),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -865,7 +865,7 @@ BUNDLE_PART_SUFFIXES = ("terrain", "buildings", "roads", "trails", "runways", "t
 def _bundle_pattern():
     import re
     alt = "|".join(re.escape(p) for p in BUNDLE_PART_SUFFIXES)
-    return re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})\.stl$", re.IGNORECASE)
+    return re.compile(rf"^(?P<tile>.+)_(?P<part>(?:{alt})(?:_body\d+)?)\.stl$", re.IGNORECASE)
 
 
 def _read_stl_corners(path):
@@ -963,11 +963,11 @@ def bundle_folder(folder, only_tile=None):
         textured = any(os.path.exists(os.path.join(folder, f"{tile}_terrain{ext}"))
                        for ext in (".obj", ".glb"))
         if textured:
-            parts = [p for p in parts if p[0] != "terrain"]
+            parts = [p for p in parts if not p[0].startswith("terrain")]
         if not parts:
             print(f"  3MF: {tile} has only a textured terrain; nothing to bundle")
             continue
-        parts.sort(key=lambda p: (0 if p[0] == "terrain" else 1, p[0]))
+        parts.sort(key=lambda p: (0 if p[0].startswith("terrain") else 1, p[0]))
         out = os.path.join(folder, f"{tile}_parts.3mf" if textured else f"{tile}.3mf")
         stale = os.path.join(folder, f"{tile}.3mf" if textured else f"{tile}_parts.3mf")
         t0 = time.time()
@@ -998,6 +998,24 @@ PREVIEW_COLORS = {
 }
 
 
+def _previous_outputs(root, stem):
+    """Files an earlier run wrote for tile `stem`, in `root` or `root/stem`."""
+    import re
+    alt = "|".join(re.escape(p) for p in BUNDLE_PART_SUFFIXES)
+    st = re.escape(stem)
+    pats = [re.compile(rf"^{st}_(?:{alt})(?:_body\d+)?\.(?:stl|obj|mtl|png|glb)$", re.IGNORECASE),
+            re.compile(rf"^{st}(?:_parts)?\.3mf$", re.IGNORECASE)]
+    found = []
+    for folder in (root, os.path.join(root, stem)):
+        if not os.path.isdir(folder):
+            continue
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and any(p.match(name) for p in pats):
+                found.append(path)
+    return sorted(found)
+
+
 def _tile_output_files(root, stems=None):
     """Find exported parts under `root` (and one level of tile folders).
 
@@ -1006,7 +1024,7 @@ def _tile_output_files(root, stems=None):
     """
     import re
     alt = "|".join(re.escape(p) for p in BUNDLE_PART_SUFFIXES)
-    pat = re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})(?:_\d+)?\.(?P<ext>stl|obj|glb)$",
+    pat = re.compile(rf"^(?P<tile>.+)_(?P<part>{alt})(?P<body>_body\d+)?\.(?P<ext>stl|obj|glb)$",
                      re.IGNORECASE)
     folders = [root] + [os.path.join(root, d) for d in sorted(os.listdir(root))
                         if os.path.isdir(os.path.join(root, d))]
@@ -2207,6 +2225,15 @@ class DEMPrintProperties(PropertyGroup):
         default=True
     )
     
+    replace_old_outputs: BoolProperty(
+        name="Replace Previous Outputs",
+        description="Before a tile is processed, delete the files an earlier run made for "
+                    "it (STL, OBJ, MTL, PNG, GLB, 3MF), so parts you've since turned off "
+                    "don't linger in the folder, the 3MF or the batch preview. Other "
+                    "files in the folder are never touched",
+        default=True
+    )
+    
     output_tile_folders: BoolProperty(
         name="Folder per Tile",
         description="Write each tile's files into its own subfolder (named after the DEM) "
@@ -2374,6 +2401,20 @@ class DEMPRINT_OT_Process(Operator):
         if props.clip_to_boundary and props.boundary_shapefile:
             print(f"Boundary clip: {os.path.basename(props.boundary_shapefile)}")
         print("="*70 + "\n")
+        
+        if props.replace_old_outputs:
+            stem = os.path.splitext(os.path.basename(props.dem_file))[0]
+            out_root = bpy.path.abspath(props.output_path) if props.output_path else ""
+            if not (out_root and os.path.isdir(out_root)):
+                out_root = os.path.dirname(props.dem_file)
+            old_files = _previous_outputs(out_root, stem)
+            for path in old_files:
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    print(f"  Could not remove old output {os.path.basename(path)}: {e}")
+            if old_files:
+                print(f"Removed {len(old_files)} output file(s) from the previous run")
         
         try:
             # Step 1: Import DEM
@@ -9613,6 +9654,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "raster_crs", text="CRS (e.g. EPSG:4414)")
         box.prop(props, "output_path", text="Output")
         box.prop(props, "output_tile_folders")
+        box.prop(props, "replace_old_outputs")
         box.prop(props, "cleanup_bgis_files")
         box.prop(props, "bundle_3mf")
         
