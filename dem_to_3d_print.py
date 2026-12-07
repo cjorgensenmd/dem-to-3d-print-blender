@@ -2,7 +2,12 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.7 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.8 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.8): N/E/S/W inlaid in the trunk faces (with the filename label)
+  where there is room; the north arrow goes on the bottom only when N
+  doesn't fit on the north wall, in a solid patch clear of the cells.
+- NEW (9.8): BlenderGIS's <name>_bgis.tif/.wld temp files are deleted after
+  import and never picked up as DEMs by a batch.
 - NEW (9.7): Every real-world size (road/trail/runway/fence/water widths,
   heights, depths, building sizes, labels) has a unit menu: m, ft or mm on
   the print; switching converts the number. New print-friendly defaults.
@@ -64,7 +69,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 7, 0),
+    "version": (9, 8, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -741,7 +746,7 @@ def _imagery_index(folder):
     if not folder or not os.path.isdir(folder):
         return out
     for name in sorted(os.listdir(folder)):
-        if not name.lower().endswith((".tif", ".tiff")):
+        if not name.lower().endswith((".tif", ".tiff")) or _is_bgis_artifact(name):
             continue
         p = os.path.join(folder, name)
         mt = os.path.getmtime(p)
@@ -806,6 +811,21 @@ def _dem_crs_epsg(context, props):
             if v.isdigit():
                 return int(v)
     return None
+
+
+def _is_bgis_artifact(path):
+    """BlenderGIS writes <name>_bgis.tif / _bgis.wld next to a DEM it imports."""
+    return os.path.splitext(os.path.basename(path))[0].lower().endswith("_bgis")
+
+
+def _bgis_files_for(dem_path):
+    folder = os.path.dirname(dem_path) or "."
+    stem = os.path.splitext(os.path.basename(dem_path))[0].lower() + "_bgis"
+    try:
+        return {os.path.join(folder, f) for f in os.listdir(folder)
+                if os.path.splitext(f)[0].lower() == stem}
+    except OSError:
+        return set()
 
 
 def _geoscn_origin(scene):
@@ -1220,6 +1240,13 @@ class DEMPrintProperties(PropertyGroup):
             ('NONE', "None", "No label"),
         ],
         default='SIDE'
+    )
+    
+    compass_letters: BoolProperty(
+        name="Compass Letters on Walls",
+        description="Inlay N, E, S and W in the trunk faces (same color as the filename "
+                    "label) wherever the face is tall enough",
+        default=True
     )
     
     label_height: FloatProperty(
@@ -1824,6 +1851,13 @@ class DEMPrintProperties(PropertyGroup):
         subtype='DIR_PATH'
     )
     
+    cleanup_bgis_files: BoolProperty(
+        name="Remove BlenderGIS Temp Files",
+        description="Delete the <name>_bgis.tif / _bgis.wld copies BlenderGIS writes next to "
+                    "each DEM it imports, once they're no longer needed",
+        default=True
+    )
+    
     output_tile_folders: BoolProperty(
         name="Folder per Tile",
         description="Write each tile's files into its own subfolder (named after the DEM) "
@@ -1944,7 +1978,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.7")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.8")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -2015,6 +2049,9 @@ class DEMPRINT_OT_Process(Operator):
             dem_obj = bpy.data.objects.get(dem_obj_name)
             final_vertices = len(dem_obj.data.vertices)
             print(f"✓ Modifiers applied: {final_vertices:,} vertices")
+            # The displacement is baked into the mesh now; BlenderGIS's
+            # _bgis copies of the DEM are no longer needed.
+            self._cleanup_bgis(props)
             
             # Lowest point of the terrain surface, measured BEFORE the base is
             # extruded (afterwards the lowest vertex is the bottom of the
@@ -2206,8 +2243,9 @@ class DEMPRINT_OT_Process(Operator):
                     return {'CANCELLED'}
             else:
                 self._step("Step 9/12: Skipping filename deboss...")
-                # Still add north arrow if enabled (without filename text)
-                if props.add_north_arrow:
+                # Still add north arrow if enabled (without filename text). With a
+                # trunk base the arrow is placed later, only if N doesn't fit on a wall.
+                if props.add_north_arrow and not props.use_trunk_base:
                     dem_obj = bpy.data.objects.get(dem_obj_name)
                     min_z = min((dem_obj.matrix_world @ v.co).z for v in dem_obj.data.vertices)
                     bbox = [dem_obj.matrix_world @ Vector(corner) for corner in dem_obj.bound_box]
@@ -2275,7 +2313,8 @@ class DEMPRINT_OT_Process(Operator):
                     context, dem_obj,
                     [building_obj, road_obj, trail_obj, runway_obj,
                      taxiway_obj, fence_obj, labels_obj, water_obj],
-                    props, label_text=label_text)
+                    props, label_text=label_text,
+                    compass=props.compass_letters, north_arrow=props.add_north_arrow)
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 if dem_obj is None or len(dem_obj.data.vertices) == 0:
                     self.report({'ERROR'}, "Trunk base destroyed the terrain mesh!")
@@ -2590,9 +2629,27 @@ class DEMPRINT_OT_Process(Operator):
         # Set object color for viewport solid mode with Object color option
         obj.color = material.diffuse_color
     
+    def _cleanup_bgis(self, props):
+        """Delete this DEM's <name>_bgis.* copies once the mesh no longer needs
+        them. BlenderGIS rewrites them on every import, so leftovers from
+        earlier runs go too."""
+        if not props.cleanup_bgis_files:
+            return
+        for f in sorted(_bgis_files_for(props.dem_file)):
+            for img in list(bpy.data.images):
+                if img.filepath and os.path.normcase(bpy.path.abspath(img.filepath)) == os.path.normcase(f) \
+                        and img.users == 0:
+                    bpy.data.images.remove(img)
+            try:
+                os.remove(f)
+                print(f"  Removed BlenderGIS temp file {os.path.basename(f)}")
+            except OSError as e:
+                print(f"  Could not remove {os.path.basename(f)}: {e}")
+
     def import_dem(self, context, props):
         """Import DEM using BlenderGIS"""
         before = set(context.scene.objects)
+        self._bgis_before = _bgis_files_for(props.dem_file)
         
         # Track the user's CRS for our own use (storing on scene so other methods see it)
         crs = props.raster_crs.strip()
@@ -7821,7 +7878,8 @@ class DEMPRINT_OT_Process(Operator):
         bpy.data.objects.remove(holes_obj, do_unlink=True)
         print(f"✓ Mounting holes added (4 corners)")
     
-    def shape_trunk_base(self, context, dem_obj, overlay_objs, props, label_text=None):
+    def shape_trunk_base(self, context, dem_obj, overlay_objs, props, label_text=None,
+                         compass=False, north_arrow=False):
         """Shape the tile underside: thin top band, sloped underside, tapered
         rounded trunk, and (optionally) open-bottom hollow cells.
 
@@ -8184,99 +8242,200 @@ class DEMPRINT_OT_Process(Operator):
         print(f"  Envelope: {len(env_mesh.polygons):,} faces")
 
         # ---------------------------------------------------------------
-        # Filename label, inlaid flush in the south face of the trunk
+        # Filename label, compass letters and north arrow: flush inlays in
+        # the trunk faces (one separate-colour part, exported as _label.stl)
         # ---------------------------------------------------------------
         label_obj = None
+        parts = []                      # inlay objects, joined at the end
+        bottom_used = []                # (x0, x1, y0, y1) already taken on the bottom
+        denom = 1.0 - tan_t * cot_f
+        margin = 1.0 * k
+        st, ct = math.sin(math.radians(taper)), math.cos(math.radians(taper))
+        if cot_t is None:
+            st, ct = 0.0, 1.0
+        # name: (edge profile, coords along face, face centre, inset, outward, right,
+        #        base point fn(along offset, height), half length of the straight part)
+        faces = {
+            "south": (prof_s, xs, cx, iy, (0.0, -1.0), (1.0, 0.0),
+                      lambda a, sh: (cx + a, min_y + iy - sh * tan_t), width / 2 - hx),
+            "east": (prof_e, ys, cy, ix, (1.0, 0.0), (0.0, 1.0),
+                     lambda a, sh: (max_x - ix + sh * tan_t, cy + a), height / 2 - hy),
+            "west": (prof_w, ys, cy, ix, (-1.0, 0.0), (0.0, -1.0),
+                     lambda a, sh: (min_x + ix - sh * tan_t, cy - a), height / 2 - hy),
+            "north": (prof_n, xs, cx, iy, (0.0, 1.0), (-1.0, 0.0),
+                      lambda a, sh: (cx - a, max_y - iy + sh * tan_t), width / 2 - hx),
+        }
+        room_report = {}
+
+        def face_room(name, along, half_span):
+            """Height of the trunk face (above the bed) over a stretch of it."""
+            prof, coords, centre, inset, out_v, right_v, _bp, _hl = faces[name]
+            # `along` runs in the face's reading direction; convert to coords
+            sign = right_v[0] + right_v[1]
+            c0 = centre + sign * along
+            sel = (coords >= c0 - half_span) & (coords <= c0 + half_span)
+            pv = prof[sel]
+            pv = pv[~np.isnan(pv)]
+            if len(pv) == 0 or denom <= 0:
+                return 0.0
+            return max((pv.min() - band - base_z - inset * cot_f) / denom, 0.0)
+
+        def put_on_face(name, text, h, along):
+            _p, _c, _ce, _i, (ox, oy), (rx, ry), base_pt, _hl = faces[name]
+            sh = margin + h / 2.0
+            px, py = base_pt(along, sh)
+            basis = ((rx, ry, 0.0), (ox * st, oy * st, ct), (ox * ct, oy * ct, -st))
+            part, cutter = self._make_inlay_label(
+                context, text, h, props.label_depth * k, Vector((px, py, base_z + sh)),
+                0.0, k, basis=basis)
+            ok = self._boolean_apply(env, cutter, 'DIFFERENCE', f"'{text}' recess")
+            bpy.data.objects.remove(cutter, do_unlink=True)
+            if not ok:
+                bpy.data.objects.remove(part, do_unlink=True)
+                return None
+            parts.append(part)
+            return part
+
+        def width_along(obj, right):
+            co = [obj.matrix_world @ v.co for v in obj.data.vertices]
+            pr = [c.x * right[0] + c.y * right[1] for c in co]
+            return max(pr) - min(pr)
+
+        def bottom_spot(half_w, half_h, prefer_north=False):
+            """Centre of a solid patch on the bottom, inside the trunk, clear of
+            hollow cells and of anything already placed there."""
+            ys_try = np.arange(min_y + iy + half_h + 1.5 * k, max_y - iy - half_h, 2.0 * k)
+            if prefer_north:
+                ys_try = ys_try[::-1]
+            xs_try = np.arange(min_x + ix + half_w + 1.5 * k, max_x - ix - half_w, 4.0 * k)
+            cands = [(cx, yy) for yy in ys_try] + [(xx, yy) for yy in ys_try[::2] for xx in xs_try]
+            for (px, py) in cands:
+                if any(px - half_w < r[1] and px + half_w > r[0] and
+                       py - half_h < r[3] and py + half_h > r[2] for r in bottom_used):
+                    continue
+                mx = (xs >= px - half_w) & (xs <= px + half_w)
+                my = (ys >= py - half_h) & (ys <= py + half_h)
+                sub = np.ix_(my, mx)
+                if np.all(L[sub] <= deep + 1e-9) and np.all(sdf_base[sub] < -1.0 * k):
+                    bottom_used.append((px - half_w, px + half_w, py - half_h, py + half_h))
+                    return px, py
+            return None
+
+        BOTTOM = ((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0))   # reads from below
+
+        def put_on_bottom(text, h, spot):
+            part, cutter = self._make_inlay_label(
+                context, text, h, props.label_depth * k, Vector((spot[0], spot[1], base_z)),
+                0.0, k, basis=BOTTOM)
+            ok = self._boolean_apply(env, cutter, 'DIFFERENCE', f"'{text}' recess")
+            bpy.data.objects.remove(cutter, do_unlink=True)
+            if not ok:
+                bpy.data.objects.remove(part, do_unlink=True)
+                return None
+            parts.append(part)
+            return part
+
+        h_label = props.label_height * k
+
+        # 1. Filename digits: first trunk face with room (S, E, W, N), else the bottom
+        label_face, label_half = None, 0.0
         if label_text:
-            # Try the trunk faces in order S, E, W, N: each is usable where
-            # the trunk wall rises far enough before meeting the sloped
-            # underside. Text reads for someone looking at that face.
-            denom = 1.0 - tan_t * cot_f
-            margin = 1.0 * k
-            st, ct = math.sin(math.radians(taper)), math.cos(math.radians(taper))
-            if cot_t is None:
-                st, ct = 0.0, 1.0
-            span = props.label_height * k * 0.75 * len(label_text) / 2 + 2 * k
-            faces = [
-                # name, edge profile, coords, centre, inset, outward(x,y), right(x,y), base point fn
-                ("south", prof_s, xs, cx, iy, (0.0, -1.0), (1.0, 0.0),
-                 lambda sh: (cx, min_y + iy - sh * tan_t)),
-                ("east", prof_e, ys, cy, ix, (1.0, 0.0), (0.0, 1.0),
-                 lambda sh: (max_x - ix + sh * tan_t, cy)),
-                ("west", prof_w, ys, cy, ix, (-1.0, 0.0), (0.0, -1.0),
-                 lambda sh: (min_x + ix - sh * tan_t, cy)),
-                ("north", prof_n, xs, cx, iy, (0.0, 1.0), (-1.0, 0.0),
-                 lambda sh: (cx, max_y - iy + sh * tan_t)),
-            ]
-            placed = False
-            avail_report = []
-            for name, prof, coords, centre, inset, (ox, oy), (rx, ry), base_pt in faces:
-                sel = (coords >= centre - span) & (coords <= centre + span)
-                pv = prof[sel]
-                pv = pv[~np.isnan(pv)]
-                if len(pv) == 0 or denom <= 0:
+            est_half = 0.4 * h_label * len(label_text) + 2 * k
+            for name in ("south", "east", "west", "north"):
+                avail = face_room(name, 0.0, est_half)
+                room_report[name] = avail
+                h = min(h_label, avail - 2 * margin)
+                if h < 2.5 * k:
                     continue
-                avail = (pv.min() - band - base_z - inset * cot_f) / denom
-                avail_report.append(f"{name} {max(avail, 0)/k:.1f}")
-                h_txt = min(props.label_height * k, avail - 2 * margin)
-                if h_txt < 2.5 * k:
-                    continue
-                sh = margin + h_txt / 2.0
-                px, py = base_pt(sh)
-                basis = ((rx, ry, 0.0),
-                         (ox * st, oy * st, ct),
-                         (ox * ct, oy * ct, -st))
-                label_obj, cutter = self._make_inlay_label(
-                    context, label_text, h_txt, props.label_depth * k,
-                    Vector((px, py, base_z + sh)), 0.0, k, basis=basis)
-                ok_cut = self._boolean_apply(env, cutter, 'DIFFERENCE', "label recess")
-                bpy.data.objects.remove(cutter, do_unlink=True)
-                if ok_cut:
-                    placed = True
-                    print(f"  Label '{label_text}' inlaid in {name} trunk face "
-                          f"({h_txt/k:.1f} mm tall)")
+                part = put_on_face(name, label_text, h, 0.0)
+                if part:
+                    label_face = name
+                    label_half = width_along(part, faces[name][5]) / 2.0
+                    print(f"  Label '{label_text}' inlaid in {name} trunk face ({h/k:.1f} mm tall)")
                     break
-                bpy.data.objects.remove(label_obj, do_unlink=True)
-                label_obj = None
-            avail = 0.0
-            if not placed:
-                # Fall back to the bottom: find a solid patch (no cell) inside
-                # the trunk, nearest the south side, and inlay it there,
-                # mirrored so it reads from below.
-                h_b = props.label_height * k
-                half_w = 0.4 * h_b * len(label_text) + 1.0 * k
-                half_h = h_b / 2.0 + 1.0 * k
-                spot = None
-                cands = [(cx, yy) for yy in np.arange(min_y + iy + half_h + 1.5 * k,
-                                                     max_y - iy - half_h, 2.0 * k)]
-                cands += [(xx, yy) for yy in np.arange(min_y + iy + half_h + 1.5 * k,
-                                                      max_y - iy - half_h, 4.0 * k)
-                          for xx in np.arange(min_x + ix + half_w + 1.5 * k,
-                                              max_x - ix - half_w, 4.0 * k)]
-                for (px, py) in cands:
-                    mx = (xs >= px - half_w) & (xs <= px + half_w)
-                    my = (ys >= py - half_h) & (ys <= py + half_h)
-                    sub = np.ix_(my, mx)
-                    if (np.all(L[sub] <= deep + 1e-9) and
-                            np.all(sdf_base[sub] < -1.0 * k)):
-                        spot = (px, py)
-                        break
-                if spot:
-                    label_obj, cutter = self._make_inlay_label(
-                        context, label_text, h_b, props.label_depth * k,
-                        Vector((spot[0], spot[1], base_z)), 0.0, k,
-                        basis=((-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)))
-                    ok_cut = self._boolean_apply(env, cutter, 'DIFFERENCE', "label recess")
-                    bpy.data.objects.remove(cutter, do_unlink=True)
-                    if ok_cut:
-                        print(f"  Label '{label_text}' inlaid in the bottom (trunk faces too "
-                              f"short: {', '.join(avail_report)} mm); reads from below")
-                    else:
-                        bpy.data.objects.remove(label_obj, do_unlink=True)
-                        label_obj = None
+            if label_face is None:
+                spot = bottom_spot(0.4 * h_label * len(label_text) + 1.0 * k, h_label / 2 + 1.0 * k)
+                if spot and put_on_bottom(label_text, h_label, spot):
+                    print(f"  Label '{label_text}' inlaid in the bottom (trunk faces too short: "
+                          + ", ".join(f"{n} {v/k:.1f}" for n, v in room_report.items())
+                          + " mm); reads from below")
                 else:
-                    print(f"  Label skipped: trunk faces too short ({', '.join(avail_report)} mm) "
-                          f"and no solid patch on the bottom")
+                    print("  Label skipped: trunk faces too short and no solid patch on the bottom")
+
+        # 2. Compass letters, one per trunk face where there is room. On the
+        #    face that carries the filename, the letter goes beside it.
+        placed_letters = []
+        if compass:
+            for name, letter in (("north", "N"), ("east", "E"), ("south", "S"), ("west", "W")):
+                half_len = faces[name][7]
+                h = h_label
+                along = 0.0
+                if name == label_face:
+                    along = label_half + 3.0 * k + 0.4 * h
+                    if along + 0.4 * h > half_len - 2 * k:
+                        continue
+                avail = face_room(name, along, 0.5 * h + 1.0 * k)
+                h = min(h, avail - 2 * margin)
+                if h < 3.0 * k:
+                    continue
+                if name == label_face:
+                    along = label_half + 3.0 * k + 0.4 * h
+                if put_on_face(name, letter, h, along):
+                    placed_letters.append(letter)
+            if placed_letters:
+                print(f"  Compass letters on trunk faces: {', '.join(placed_letters)}"
+                      + ("" if len(placed_letters) == 4 else
+                         f" (no room for {', '.join(l for l in 'NESW' if l not in placed_letters)})"))
+            else:
+                print("  Compass letters: no trunk face tall enough")
+
+        # 3. North arrow on the bottom, only when north isn't marked on a wall
+        if north_arrow and "N" not in placed_letters:
+            H = 1.6 * h_label
+            spot = bottom_spot(0.3 * H + 1.0 * k, (H + 1.5 * k + h_label) / 2 + 1.0 * k,
+                               prefer_north=True)
+            if spot:
+                ax, ay = spot[0], spot[1] - (h_label + 1.5 * k) / 2      # N goes past the tip
+                outline = [(0.0, 0.5), (0.3, 0.05), (0.09, 0.05), (0.09, -0.5),
+                           (-0.09, -0.5), (-0.09, 0.05), (-0.3, 0.05)]
+                pts = [(ax + u * H, ay + w * H) for (u, w) in outline]
+                for nm, lo, hi in (("Arrow", base_z, base_z + props.label_depth * k),
+                                   ("Arrow_Cutter", base_z - 0.3 * k, base_z + props.label_depth * k)):
+                    bmA = bmesh.new()
+                    vb = [bmA.verts.new((x, y, lo)) for (x, y) in pts]
+                    vt = [bmA.verts.new((x, y, hi)) for (x, y) in pts]
+                    bmA.faces.new(vb[::-1]); bmA.faces.new(vt)
+                    for i in range(len(pts)):
+                        j = (i + 1) % len(pts)
+                        bmA.faces.new((vb[i], vb[j], vt[j], vt[i]))
+                    bmesh.ops.recalc_face_normals(bmA, faces=bmA.faces[:])
+                    meA = bpy.data.meshes.new(nm); bmA.to_mesh(meA); bmA.free()
+                    obA = bpy.data.objects.new(nm, meA); context.collection.objects.link(obA)
+                    if nm == "Arrow":
+                        arrow_part = obA
+                    else:
+                        arrow_cut = obA
+                ok = self._boolean_apply(env, arrow_cut, 'DIFFERENCE', "arrow recess")
+                bpy.data.objects.remove(arrow_cut, do_unlink=True)
+                if ok:
+                    parts.append(arrow_part)
+                    put_on_bottom("N", h_label, (spot[0], spot[1] + (H + 1.5 * k) / 2))
+                    print("  North arrow inlaid in the bottom (no room for N on the north wall)")
+                else:
+                    bpy.data.objects.remove(arrow_part, do_unlink=True)
+            else:
+                print("  North arrow skipped: no solid patch on the bottom")
+
+        # Join every inlay into one label object
+        if parts:
+            bpy.ops.object.select_all(action='DESELECT')
+            for o in parts:
+                o.select_set(True)
+            context.view_layer.objects.active = parts[0]
+            if len(parts) > 1:
+                bpy.ops.object.join()
+            label_obj = context.view_layer.objects.active
+            label_obj.name = "Label"
 
         # ---------------------------------------------------------------
         # Intersect terrain and overlays with the envelope
@@ -8889,10 +9048,11 @@ class DEMPRINT_OT_BatchProcess(Operator):
             print(f"  [{n+1}/{len(dem_files)}] {os.path.basename(path)}: lowest {zmin:.2f}")
             bpy.ops.object.select_all(action='SELECT')
             bpy.ops.object.delete(use_global=False)
-            for coll in (bpy.data.meshes, bpy.data.images, bpy.data.textures):
+            for coll in (bpy.data.meshes, bpy.data.textures, bpy.data.images):
                 for block in list(coll):
                     if block.users == 0:
                         coll.remove(block)
+            DEMPRINT_OT_Process._cleanup_bgis(self, props)
         props.dem_file = original
         if lowest is None:
             return None
@@ -8912,11 +9072,11 @@ class DEMPRINT_OT_BatchProcess(Operator):
         if props.batch_recursive:
             for root, dirs, files in os.walk(props.batch_folder):
                 for f in files:
-                    if os.path.splitext(f)[1].lower() in valid_extensions:
+                    if os.path.splitext(f)[1].lower() in valid_extensions and not _is_bgis_artifact(f):
                         dem_files.append(os.path.join(root, f))
         else:
             for f in os.listdir(props.batch_folder):
-                if os.path.splitext(f)[1].lower() in valid_extensions:
+                if os.path.splitext(f)[1].lower() in valid_extensions and not _is_bgis_artifact(f):
                     dem_files.append(os.path.join(props.batch_folder, f))
         
         if not dem_files:
@@ -9040,6 +9200,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "raster_crs", text="CRS (e.g. EPSG:4414)")
         box.prop(props, "output_path", text="Output")
         box.prop(props, "output_tile_folders")
+        box.prop(props, "cleanup_bgis_files")
         box.prop(props, "bundle_3mf")
         
         # Print size
@@ -9107,7 +9268,9 @@ class DEMPRINT_PT_MainPanel(Panel):
             box.prop(props, "label_depth")
         elif props.label_mode == 'BOTTOM':
             box.prop(props, "text_depth")
-        box.prop(props, "add_north_arrow")
+        box.prop(props, "compass_letters")
+        box.prop(props, "add_north_arrow",
+                 text="North Arrow on Bottom" + (" (if no room for N on wall)" if props.use_trunk_base else ""))
         
         # Alignment cutouts
         box = layout.box()
@@ -9293,10 +9456,12 @@ class DEMPRINT_PT_MainPanel(Panel):
             count = 0
             if props.batch_recursive:
                 for root, dirs, files in os.walk(props.batch_folder):
-                    count += sum(1 for f in files if os.path.splitext(f)[1].lower() in valid_extensions)
+                    count += sum(1 for f in files if os.path.splitext(f)[1].lower() in valid_extensions
+                                 and not _is_bgis_artifact(f))
             else:
                 count = sum(1 for f in os.listdir(props.batch_folder) 
-                           if os.path.splitext(f)[1].lower() in valid_extensions)
+                           if os.path.splitext(f)[1].lower() in valid_extensions
+                           and not _is_bgis_artifact(f))
             box.label(text=f"Found {count} DEM files", icon='INFO')
             
             row = box.row()
@@ -9664,7 +9829,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.7")
+    print("DEM to 3D Print STL v9.8")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")

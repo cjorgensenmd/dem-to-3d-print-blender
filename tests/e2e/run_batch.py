@@ -21,7 +21,7 @@ p.add_mounting_holes = True
 p.use_trunk_base = True
 p.trunk_hollow = 'AUTO'
 p.label_mode = 'SIDE'
-p.add_north_arrow = False
+p.add_north_arrow = bool(os.environ.get('ARROW'))
 if os.environ.get('ROADS'):
     p.add_roads = True
     p.road_shapefile = '/home/claude/e2e/shp/roads.shp'
