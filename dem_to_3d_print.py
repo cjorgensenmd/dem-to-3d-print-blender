@@ -2,7 +2,14 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.5 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.6 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- FIX (9.6): Auto cut measured the lowest point after the base was
+  extruded, so it cut below the extrusion and nothing was removed (507 mm
+  tall tiles). It now uses the terrain surface.
+- FIX (9.6): A boolean that silently does nothing (MANIFOLD refusing
+  non-manifold input) is no longer counted as success.
+- FIX (9.6): Shapefile segments that cross a tile with both ends outside
+  are kept. Each step prints its time in the console.
 - NEW (9.5): Each tile's files go in their own subfolder. 3MF bundling is
   built in (no external script) and runs after every tile. Textured mode:
   with a textured terrain OBJ/GLB the 3MF leaves the terrain out and is named
@@ -52,7 +59,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 5, 0),
+    "version": (9, 6, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -810,6 +817,12 @@ def _geoscn_origin(scene):
 
 
 
+def _same_bounds(obj, before, tol=1e-6):
+    """True if obj's bounding box equals `before` (a list of 8 corner tuples)."""
+    now = [tuple(c) for c in obj.bound_box]
+    return all(abs(a - b) <= tol * max(1.0, abs(a)) for p, q in zip(now, before) for a, b in zip(p, q))
+
+
 # ===========================================================================
 # 3MF bundling (built in since v9.5; replaces the external bundle_tile_stls.py)
 # ---------------------------------------------------------------------------
@@ -1216,6 +1229,13 @@ class DEMPrintProperties(PropertyGroup):
         min=0.0,
         max=1.0,
         default=(0.45, 0.40, 0.33)
+    )
+    
+    imagery_keep_stl: BoolProperty(
+        name="Keep Terrain STL",
+        description="Also keep the plain terrain STL when a textured terrain is written. Off "
+                    "saves one large file per tile; the textured OBJ/GLB replaces it",
+        default=False
     )
     
     imagery_format: EnumProperty(
@@ -1742,6 +1762,15 @@ class DEMPRINT_OT_Process(Operator):
         
         return file_ext in valid_extensions
     
+    def _step(self, msg):
+        """Report a step and print how long the previous one took."""
+        now = time.time()
+        last = getattr(self, "_step_last", None)
+        if last is not None:
+            print(f"  [{now - last[1]:.1f}s] {last[0]}")
+        self._step_last = (msg, now)
+        self.report({'INFO'}, msg)
+
     def execute(self, context):
         props = context.scene.dem_print_props
         
@@ -1752,7 +1781,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.5")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.6")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -1778,7 +1807,7 @@ class DEMPRINT_OT_Process(Operator):
         
         try:
             # Step 1: Import DEM
-            self.report({'INFO'}, "Step 1/11: Importing DEM...")
+            self._step("Step 1/11: Importing DEM...")
             dem_obj = self.import_dem(context, props)
             if not dem_obj:
                 return {'CANCELLED'}
@@ -1801,11 +1830,11 @@ class DEMPRINT_OT_Process(Operator):
             print(f"✓ Imported: {dem_width:.0f}×{dem_height:.0f} {self._unit_label}")
             
             # Step 2: Set subdivision
-            self.report({'INFO'}, f"Step 2/11: Setting subdivision (level {props.subdivision_levels})...")
+            self._step(f"Step 2/11: Setting subdivision (level {props.subdivision_levels})...")
             self.set_subdivision_level(dem_obj, props.subdivision_levels)
             
             # Step 3: Apply modifiers
-            self.report({'INFO'}, "Step 3/11: Applying modifiers...")
+            self._step("Step 3/11: Applying modifiers...")
             print("  This is the slowest step - please be patient...")
             
             bpy.context.view_layer.update()
@@ -1818,12 +1847,22 @@ class DEMPRINT_OT_Process(Operator):
             final_vertices = len(dem_obj.data.vertices)
             print(f"✓ Modifiers applied: {final_vertices:,} vertices")
             
+            # Lowest point of the terrain surface, measured BEFORE the base is
+            # extruded (afterwards the lowest vertex is the bottom of the
+            # extrusion, which made auto cut cut nothing).
+            import numpy as _np
+            _co = _np.empty(len(dem_obj.data.vertices) * 3)
+            dem_obj.data.vertices.foreach_get("co", _co)
+            _mw = _np.array(dem_obj.matrix_world)
+            self._terrain_min_z = float((_co.reshape(-1, 3) @ _mw[2, :3] + _mw[2, 3]).min())
+            print(f"  Lowest terrain point: {self._terrain_min_z:.2f}")
+            
             # Step 4: Extrude base
-            self.report({'INFO'}, f"Step 4/11: Creating base ({props.extrude_depth}m)...")
+            self._step(f"Step 4/11: Creating base ({props.extrude_depth}m)...")
             self.extrude_base(dem_obj, self.to_dem(props.extrude_depth))
             
             # Step 5: Cut flat bottom
-            self.report({'INFO'}, "Step 5/11: Cutting flat bottom...")
+            self._step("Step 5/11: Cutting flat bottom...")
             cut_elev = self.calculate_cut_elevation(dem_obj, props)
             print(f"  Cutting at elevation: {cut_elev:.2f} {self._unit_label}")
             self.cut_flat_bottom(dem_obj, cut_elev)
@@ -1842,7 +1881,7 @@ class DEMPRINT_OT_Process(Operator):
             # Step 6: Add buildings (before scaling, after terrain is complete)
             building_obj = None
             if props.add_buildings:
-                self.report({'INFO'}, "Step 6/11: Adding buildings...")
+                self._step("Step 6/11: Adding buildings...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 
                 if props.building_source == 'CITYJSON' and props.building_cityjson and os.path.exists(props.building_cityjson):
@@ -1865,30 +1904,30 @@ class DEMPRINT_OT_Process(Operator):
                 else:
                     print("  No valid building file specified")
             else:
-                self.report({'INFO'}, "Step 6/11: Skipping buildings...")
+                self._step("Step 6/11: Skipping buildings...")
             
             # Step 7: Add roads (before scaling, after terrain is complete)
             road_obj = None
             if props.add_roads and props.road_shapefile and os.path.exists(props.road_shapefile):
-                self.report({'INFO'}, "Step 7/12: Adding roads...")
+                self._step("Step 7/12: Adding roads...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 road_obj = self.add_roads(context, dem_obj, props)
             else:
-                self.report({'INFO'}, "Step 7/12: Skipping roads...")
+                self._step("Step 7/12: Skipping roads...")
             
             # Step 8: Add trails (before scaling, after terrain is complete)
             trail_obj = None
             if props.add_trails and props.trail_shapefile and os.path.exists(props.trail_shapefile):
-                self.report({'INFO'}, "Step 8/12: Adding trails...")
+                self._step("Step 8/12: Adding trails...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 trail_obj = self.add_trails(context, dem_obj, props)
             else:
-                self.report({'INFO'}, "Step 8/12: Skipping trails...")
+                self._step("Step 8/12: Skipping trails...")
             
             # Step 8a: Add runways (reuses the trail mechanism with different width/name)
             runway_obj = None
             if props.add_runways and props.runway_shapefile and os.path.exists(props.runway_shapefile):
-                self.report({'INFO'}, "Adding runways...")
+                self._step("Adding runways...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 runway_obj = self.add_trails(
                     context, dem_obj, props,
@@ -1903,7 +1942,7 @@ class DEMPRINT_OT_Process(Operator):
             # Step 8a2: Add taxiways (reuses the trail mechanism)
             taxiway_obj = None
             if props.add_taxiways and props.taxiway_shapefile and os.path.exists(props.taxiway_shapefile):
-                self.report({'INFO'}, "Adding taxiways...")
+                self._step("Adding taxiways...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 taxiway_obj = self.add_trails(
                     context, dem_obj, props,
@@ -1919,28 +1958,28 @@ class DEMPRINT_OT_Process(Operator):
             # polygons get their interior faces stripped to leave only the perimeter edges)
             fence_obj = None
             if props.add_fence and props.fence_shapefile and os.path.exists(props.fence_shapefile):
-                self.report({'INFO'}, "Adding border fence...")
+                self._step("Adding border fence...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 fence_obj = self.add_fence(context, dem_obj, props)
             
             # Step 8b: Add road labels if enabled
             labels_obj = None
             if props.add_road_labels and props.road_shapefile and os.path.exists(props.road_shapefile):
-                self.report({'INFO'}, "Generating road labels...")
+                self._step("Generating road labels...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 labels_obj = self.add_road_labels(context, dem_obj, road_obj, props)
             
             # Step 8d: Add water bodies (before scaling, after terrain is complete)
             water_obj = None
             if props.add_water and props.water_shapefile and os.path.exists(props.water_shapefile):
-                self.report({'INFO'}, "Adding water bodies...")
+                self._step("Adding water bodies...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 water_obj = self.add_water_bodies(context, dem_obj, props)
             
             # Step 8c: Clip to boundary shapefile (military base perimeter, etc.)
             boundary_clipped = False
             if props.clip_to_boundary and props.boundary_shapefile and os.path.exists(props.boundary_shapefile):
-                self.report({'INFO'}, "Clipping to boundary shapefile...")
+                self._step("Clipping to boundary shapefile...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 clip_result = self.clip_to_boundary(context, dem_obj, props,
                                                      building_obj=building_obj,
@@ -1987,7 +2026,7 @@ class DEMPRINT_OT_Process(Operator):
                 _runs = _re.findall(r"\d+", _base)
                 label_text = max(_runs, key=len) if _runs else _base
             if props.label_mode == 'BOTTOM':
-                self.report({'INFO'}, "Step 9/12: Adding debossed text...")
+                self._step("Step 9/12: Adding debossed text...")
                 filename = os.path.splitext(os.path.basename(props.dem_file))[0]
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 self.add_text_before_scale(context, dem_obj, filename, props)
@@ -1997,7 +2036,7 @@ class DEMPRINT_OT_Process(Operator):
                     self.report({'ERROR'}, "Text boolean destroyed mesh!")
                     return {'CANCELLED'}
             else:
-                self.report({'INFO'}, "Step 9/12: Skipping filename deboss...")
+                self._step("Step 9/12: Skipping filename deboss...")
                 # Still add north arrow if enabled (without filename text)
                 if props.add_north_arrow:
                     dem_obj = bpy.data.objects.get(dem_obj_name)
@@ -2047,21 +2086,21 @@ class DEMPRINT_OT_Process(Operator):
                 print("  Skipping bowtie cutouts: they sit on the bottom edge, which the "
                       "tapered trunk base removes")
             elif props.add_alignment_cutouts:
-                self.report({'INFO'}, "Step 10/12: Adding bowtie alignment cutouts...")
+                self._step("Step 10/12: Adding bowtie alignment cutouts...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 self.add_alignment_cutouts(context, dem_obj, props)
             else:
-                self.report({'INFO'}, "Step 10/12: Skipping alignment cutouts...")
+                self._step("Step 10/12: Skipping alignment cutouts...")
             
             # Step 10b: Add mounting holes
             if props.add_mounting_holes:
-                self.report({'INFO'}, "Adding mounting holes...")
+                self._step("Adding mounting holes...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 self.add_mounting_holes(context, dem_obj, props)
             
             # Step 10c: Tapered trunk base (undercut sides, clip overlays to match)
             if props.use_trunk_base:
-                self.report({'INFO'}, "Shaping tapered trunk base...")
+                self._step("Shaping tapered trunk base...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 _ok, label_obj = self.shape_trunk_base(
                     context, dem_obj,
@@ -2081,7 +2120,7 @@ class DEMPRINT_OT_Process(Operator):
             # Satellite texture: bake while still in DEM coordinates
             imagery_info = None
             if props.imagery_enabled:
-                self.report({'INFO'}, "Baking satellite texture...")
+                self._step("Baking satellite texture...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 try:
                     imagery_info = self.bake_imagery_texture(context, dem_obj, props)
@@ -2090,7 +2129,7 @@ class DEMPRINT_OT_Process(Operator):
                     print(f"  Imagery: failed ({e}); continuing without texture")
             
             # Step 11: Scale to print size
-            self.report({'INFO'}, "Step 11/12: Scaling to print size...")
+            self._step("Step 11/12: Scaling to print size...")
             dem_obj = bpy.data.objects.get(dem_obj_name)
             scale = self.calculate_scale(dem_obj, props)
             self.scale_object(dem_obj, scale)
@@ -2196,7 +2235,7 @@ class DEMPRINT_OT_Process(Operator):
                 self.assign_material(label_obj, mat_label)
             
             # Step 12: Export
-            self.report({'INFO'}, "Step 12/12: Exporting STL...")
+            self._step("Step 12/12: Exporting STL...")
             dem_obj = bpy.data.objects.get(dem_obj_name)
             
             if boundary_clipped:
@@ -2293,7 +2332,12 @@ class DEMPRINT_OT_Process(Operator):
                 dem_obj = bpy.data.objects.get(dem_obj_name)
                 if dem_obj is not None and dem_obj.type == 'MESH':
                     try:
-                        self.export_textured_terrain(context, dem_obj, props, imagery_info)
+                        if self.export_textured_terrain(context, dem_obj, props, imagery_info) \
+                                and not props.imagery_keep_stl:
+                            _stl = self._output_base(props, "_terrain") + ".stl"
+                            if os.path.exists(_stl):
+                                os.remove(_stl)
+                                print(f"  Removed {os.path.basename(_stl)} (textured terrain replaces it)")
                     except Exception as e:
                         import traceback; traceback.print_exc()
                         print(f"  Imagery: textured export failed ({e})")
@@ -2309,6 +2353,8 @@ class DEMPRINT_OT_Process(Operator):
                     import traceback; traceback.print_exc()
                     print(f"  3MF bundling failed: {e}")
             
+            self._step("Done")
+            self._step_last = None
             elapsed_time = time.time() - start_time
             
             # Print summary — use first terrain piece if separated
@@ -2332,7 +2378,7 @@ class DEMPRINT_OT_Process(Operator):
             else:
                 time_str = f"{int(elapsed_time // 3600)}h {int((elapsed_time % 3600) // 60)}m"
             
-            self.report({'INFO'}, f"✓ SUCCESS! {os.path.basename(output_file) if output_file else 'exported'} ({time_str})")
+            self._step(f"✓ SUCCESS! {os.path.basename(output_file) if output_file else 'exported'} ({time_str})")
             
             return {'FINISHED'}
             
@@ -2495,7 +2541,9 @@ class DEMPRINT_OT_Process(Operator):
         The "1 unit" safety margin in auto-mode stays in DEM units (~0.3m on ftUS
         DEMs — sufficient margin without creating visible artifacts).
         """
-        min_z = min((obj.matrix_world @ v.co).z for v in obj.data.vertices)
+        min_z = getattr(self, "_terrain_min_z", None)
+        if min_z is None:
+            min_z = min((obj.matrix_world @ v.co).z for v in obj.data.vertices)
         if not props.auto_cut_elevation:
             return props.cut_elevation
         k = obj.dimensions.x / props.output_width   # DEM units per final mm
@@ -3383,10 +3431,17 @@ class DEMPRINT_OT_Process(Operator):
                 inside_bounds.add(i)
         
         # Find vertices connected to inside vertices
+        _wco = [building_obj.matrix_world @ v.co for v in mesh.vertices]
         connected_to_inside = set(inside_bounds)
         for edge in mesh.edges:
             v0, v1 = edge.vertices
-            if v0 in inside_bounds or v1 in inside_bounds:
+            a, b = _wco[v0], _wco[v1]
+            # Keep an edge if either end is inside, or if its bounding box
+            # overlaps the tile: a long segment can cross the tile with both
+            # ends outside (common for sparse OSM roads in the mountains).
+            if (v0 in inside_bounds or v1 in inside_bounds or
+                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
+                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
                 connected_to_inside.add(v0)
                 connected_to_inside.add(v1)
         
@@ -3677,10 +3732,17 @@ class DEMPRINT_OT_Process(Operator):
                 terrain_min_y - margin <= world_co.y <= terrain_max_y + margin):
                 inside_bounds.add(i)
         
+        _wco = [water_obj.matrix_world @ v.co for v in mesh.vertices]
         connected_to_inside = set(inside_bounds)
         for edge in mesh.edges:
             v0, v1 = edge.vertices
-            if v0 in inside_bounds or v1 in inside_bounds:
+            a, b = _wco[v0], _wco[v1]
+            # Keep an edge if either end is inside, or if its bounding box
+            # overlaps the tile: a long segment can cross the tile with both
+            # ends outside (common for sparse OSM roads in the mountains).
+            if (v0 in inside_bounds or v1 in inside_bounds or
+                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
+                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
                 connected_to_inside.add(v0)
                 connected_to_inside.add(v1)
         
@@ -4981,6 +5043,15 @@ class DEMPRINT_OT_Process(Operator):
                 srid = str(scene["dem_to_3d_print_crs"])
             except (KeyError, TypeError):
                 pass
+        if not srid:
+            # The DEM file's own GeoTIFF tags. BlenderGIS can fail to read them
+            # (then its scene CRS is just a default label, often EPSG:3857).
+            try:
+                _hdr = read_geotiff_header(bpy.path.abspath(props.dem_file))
+                if _hdr.get("epsg"):
+                    srid = f"EPSG:{_hdr['epsg']}"
+            except Exception:
+                pass
         if not srid and hasattr(scene, 'geoscn'):
             geoscn = scene.geoscn
             if hasattr(geoscn, 'crs'):
@@ -5919,10 +5990,17 @@ class DEMPRINT_OT_Process(Operator):
                 inside_bounds.add(i)
         
         # Now find vertices connected to inside vertices (keep these too)
+        _wco = [road_obj.matrix_world @ v.co for v in mesh.vertices]
         connected_to_inside = set(inside_bounds)
         for edge in mesh.edges:
             v0, v1 = edge.vertices
-            if v0 in inside_bounds or v1 in inside_bounds:
+            a, b = _wco[v0], _wco[v1]
+            # Keep an edge if either end is inside, or if its bounding box
+            # overlaps the tile: a long segment can cross the tile with both
+            # ends outside (common for sparse OSM roads in the mountains).
+            if (v0 in inside_bounds or v1 in inside_bounds or
+                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
+                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
                 connected_to_inside.add(v0)
                 connected_to_inside.add(v1)
         
@@ -6289,10 +6367,17 @@ class DEMPRINT_OT_Process(Operator):
                 inside_bounds.add(i)
         
         # Now find vertices connected to inside vertices (keep these too)
+        _wco = [trail_obj.matrix_world @ v.co for v in mesh.vertices]
         connected_to_inside = set(inside_bounds)
         for edge in mesh.edges:
             v0, v1 = edge.vertices
-            if v0 in inside_bounds or v1 in inside_bounds:
+            a, b = _wco[v0], _wco[v1]
+            # Keep an edge if either end is inside, or if its bounding box
+            # overlaps the tile: a long segment can cross the tile with both
+            # ends outside (common for sparse OSM roads in the mountains).
+            if (v0 in inside_bounds or v1 in inside_bounds or
+                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
+                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
                 connected_to_inside.add(v0)
                 connected_to_inside.add(v1)
         
@@ -7599,6 +7684,15 @@ class DEMPRINT_OT_Process(Operator):
         from mathutils.bvhtree import BVHTree
 
         dem_obj_name = dem_obj.name
+        # The fast MANIFOLD boolean needs a watertight terrain. Weld any
+        # near-duplicate vertices left by earlier booleans and report what's left.
+        _b = bmesh.new(); _b.from_mesh(dem_obj.data)
+        bmesh.ops.remove_doubles(_b, verts=_b.verts[:], dist=1e-4)
+        _nm = sum(1 for e in _b.edges if not e.is_manifold)
+        _b.to_mesh(dem_obj.data); _b.free(); dem_obj.data.update()
+        print(f"  Terrain before trunk: {len(dem_obj.data.polygons):,} faces, "
+              f"{_nm:,} non-manifold edges" + ("" if _nm == 0 else
+              " (fast solver will refuse it; the slower EXACT solver is used instead)"))
         mw = dem_obj.matrix_world
         bbox = [mw @ Vector(c) for c in dem_obj.bound_box]
         min_x = min(v.x for v in bbox); max_x = max(v.x for v in bbox)
@@ -8003,6 +8097,14 @@ class DEMPRINT_OT_Process(Operator):
                 if obj is None or obj.type != 'MESH' or len(obj.data.vertices) == 0:
                     continue
                 if self._dips_below_envelope(obj, L_grid):
+                    # Solid booleans mangle meshes that aren't watertight (road
+                    # and trail ribbons often aren't), so only clip closed ones.
+                    _b = bmesh.new(); _b.from_mesh(obj.data)
+                    _open = any(not e.is_manifold for e in _b.edges)
+                    _b.free()
+                    if _open:
+                        print(f"    {obj.name}: not watertight; left unclipped under the trunk")
+                        continue
                     self._boolean_apply(obj, env, 'INTERSECT', obj.name, keep_on_fail=True)
         elif label_obj:
             bpy.data.objects.remove(label_obj, do_unlink=True)
@@ -8251,6 +8353,7 @@ class DEMPRINT_OT_Process(Operator):
         """Apply a boolean (EXACT, then FLOAT); restore the original on failure."""
         backup = obj.data.copy()
         n_before = len(obj.data.vertices)
+        before_bounds = [tuple(c) for c in obj.bound_box]
         bpy.context.view_layer.objects.active = obj
         bpy.ops.object.select_all(action='DESELECT')
         obj.select_set(True)
@@ -8274,7 +8377,16 @@ class DEMPRINT_OT_Process(Operator):
                 if mod.name in obj.modifiers:
                     obj.modifiers.remove(mod)
                 continue
-            if len(obj.data.vertices) > 0:
+            nv = len(obj.data.vertices)
+            if nv > 0 and nv == n_before and _same_bounds(obj, before_bounds):
+                # MANIFOLD refuses non-manifold input with only a warning and
+                # leaves the mesh untouched; treat that as a failure.
+                print(f"    {label}: {solver} boolean changed nothing, trying next solver")
+                old = obj.data
+                obj.data = backup.copy()
+                bpy.data.meshes.remove(old)
+                continue
+            if nv > 0:
                 ok = True
                 break
             print(f"    {label}: {solver} boolean emptied the mesh, retrying")
@@ -8793,6 +8905,7 @@ class DEMPRINT_PT_MainPanel(Panel):
             box.prop(props, "imagery_resolution")
             box.prop(props, "imagery_base_color")
             box.prop(props, "imagery_format")
+            box.prop(props, "imagery_keep_stl")
         
         box = layout.box()
         box.label(text="Text:", icon='FONT_DATA')
@@ -9359,7 +9472,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.5")
+    print("DEM to 3D Print STL v9.6")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
