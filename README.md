@@ -6,18 +6,18 @@ A Blender addon that converts Digital Elevation Model (DEM) files into 3D-printa
 
 ## Features
 
-- **DEM to STL conversion** — Import GeoTIFF, ASC, HGT, IMG, and other DEM formats and produce watertight, 3D-printable terrain models
-- **High subdivision support** — Leverages systems with large amounts of RAM to produce extremely detailed terrain meshes (subdivision levels up to 15)
-- **CityJSON building import** — Import LoD0–LoD2 3D buildings from German cadastral (or other) CityJSON data, with roof geometry preserved
-- **Shapefile building footprints** — Import 2D building footprints and extrude to configurable height
-- **Road & trail overlays** — Import road and trail shapefiles, buffered and shrinkwrapped onto the terrain surface, exported as separate STL files for multi-color/multi-material printing
-- **Road labels** — Auto-generate 3D street name labels from shapefile attributes, positioned and oriented along roads
-- **Bowtie alignment cutouts** — Triangular registration cutouts on tile edges for aligning adjacent terrain tiles
-- **Mounting holes** — Cylindrical holes near tile corners for back-mounting with screws or pins
-- **North arrow & filename text** — Debossed compass indicator and DEM filename on the tile bottom for orientation
-- **Batch processing** — Process an entire folder of DEM tiles in one run with shared settings
-- **Multi-STL export** — Terrain, buildings, roads, trails, and labels exported as separate STL files for multi-material printing
-- **Auto flat-bottom cut** — Automatically determines the lowest elevation and cuts a flat base
+- **DEM to STL conversion**: import GeoTIFF, ASC, HGT, IMG and other DEM formats and produce watertight, 3D-printable terrain tiles
+- **Tapered trunk base**: the tile keeps a short straight wall at its edge (2.5 mm by default), then slopes inward to a rounded trunk that encloses the mounting holes. This stops tile walls bowing and keeps tiles from touching on the board
+- **Hollow or solid base, chosen per tile**: tall tiles get adaptive hollow cells (large where they fit, small where they don't) that print without supports; shallow tiles stay solid
+- **Shared auto cut for batches**: every tile in a batch is scanned first and cut at one elevation, so tile tops line up on a flat board
+- **Mounting holes**: four holes inset from the corners (10% by default), 10 mm deep unless that would break into the terrain
+- **Labels as a separate part**: the numeric part of the filename and N/S/E/W letters are inlaid in the trunk walls where there's room, as a separate STL for a second colour. If the N doesn't fit on the north wall, a north arrow goes on the bottom
+- **Satellite imagery texture**: drape your own GeoTIFF imagery over the terrain and export a textured OBJ (and/or GLB) for full-colour printing. Projections are handled without GDAL (UTM, Colorado State Plane, Web Mercator)
+- **Road, trail, building, water, runway and fence overlays**: from shapefiles (or CityJSON for buildings), each exported as its own STL for multi-colour printing
+- **Real-world or print units**: widths and heights can be entered in meters, feet or millimetres; the number converts when you switch units
+- **3MF bundles**: each tile's parts are packed into one 3MF with separate objects, ready for a multi-colour slicer
+- **Batch processing**: a whole folder of DEM tiles in one run, each tile in its own output folder. Re-running replaces the previous outputs, and BlenderGIS's temporary `_bgis` files are cleaned up so they aren't processed as tiles
+- **Batch preview**: when a batch finishes, all tiles load side by side in Blender (simplified for speed, or at full detail)
 
 ## Screenshots
 
@@ -33,27 +33,28 @@ A Blender addon that converts Digital Elevation Model (DEM) files into 3D-printa
 
 | Requirement | Version | Notes |
 |---|---|---|
-| **Blender** | 3.0+ | Tested primarily on 3.x and 4.x |
+| **Blender** | 4.5+ | Developed and tested against Blender 5.1 |
 | **BlenderGIS addon** | Latest | Required for DEM import. Install from [domlysz/BlenderGIS](https://github.com/domlysz/BlenderGIS) |
 
 ### Hardware
 
-- **RAM**: 64GB minimum recommended. Higher subdivision levels (12+) can consume 100GB+ of RAM. The addon is specifically optimized for high-RAM workstations.
+- **RAM**: 32GB or more is comfortable for 200 mm tiles at the default detail. Higher subdivision levels (12+) need much more
 - **Storage**: Adequate free disk space for large STL files (high-detail tiles can be hundreds of MB each)
 
 ### Python Dependencies (bundled with Blender)
 
-The addon uses only Blender's built-in Python modules (`bpy`, `bmesh`, `mathutils`, `json`, `os`, `math`). No additional pip packages are required.
+The addon uses Blender's bundled Python (including NumPy). No extra pip packages are needed. If `pyproj` happens to be installed it is used for reprojecting imagery; otherwise the built-in projections are used.
 
 ### Optional Data Sources
 
 - **DEM files** — GeoTIFF (`.tif`/`.tiff`), Arc ASCII Grid (`.asc`), SRTM (`.hgt`), ERDAS IMG (`.img`), or USGS DEM (`.dem`)
 - **Shapefiles** (`.shp`) — For buildings, roads, and trails. Requires accompanying `.shx`, `.dbf`, and `.prj` files.
 - **CityJSON** (`.json`/`.city.json`) — For 3D LoD2 building models (e.g., German state surveying office open data)
+- **Satellite imagery** — A folder of GeoTIFFs (any of the supported projections) covering your tiles, for the textured terrain
 
 ## Installation
 
-1. Download `dem_to_3d_print_highram_v65.py`
+1. Download `dem_to_3d_print.py`
 2. In Blender, go to **Edit → Preferences → Add-ons → Install...**
 3. Select the downloaded `.py` file and click **Install Add-on**
 4. Enable the addon by checking the box next to **"DEM to 3D Print STL (High-RAM)"**
@@ -65,57 +66,67 @@ The addon uses only Blender's built-in Python modules (`bpy`, `bmesh`, `mathutil
 
 1. Open the **DEM Print** tab in the 3D Viewport sidebar
 2. Select your DEM file and output folder
-3. Configure print size, subdivision level, and base thickness
-4. Optionally enable buildings, roads, trails, alignment cutouts, or mounting holes
-5. Click **Process DEM** — the addon will run through all steps and export STL files to your output folder
+3. Set the print size, detail level and base options (trunk base, mounting holes, labels)
+4. Optionally add overlays (roads, trails, buildings, water) and a satellite imagery folder
+5. Click **Process DEM**. The tile's files are written to a folder named after the DEM inside your output folder
 
 ### Batch Processing
 
-To process multiple DEM tiles at once:
+1. Put all DEM tiles in one folder and set it as **DEM Folder** at the bottom of the panel
+2. Choose what to show when the batch finishes: **Preview** (simplified, light on memory), **Full Detail**, or **Don't Show**
+3. Click **Process All**. With Auto Calculate Cut and Shared Batch Cut on, the tiles are scanned first so they all share one bottom elevation
+4. **Show Output Folder** loads an existing output folder side by side without re-running; **Re-bundle Output Folder** rebuilds the 3MF files after you change parts by hand
 
-1. Place all DEM files in a single folder
-2. Set the **Batch Input Folder** at the bottom of the panel
-3. Optionally enable **Include Subfolders**
-4. Click **Process All** — each tile is processed with the same settings and exported individually
+Each tile's folder holds:
+- `<tile>_terrain.stl` (or `<tile>_terrain.obj` + `.mtl` + `.png` when the imagery texture is on)
+- one STL per overlay (`_roads`, `_trails`, `_buildings`, ...) and `_label.stl` for the inlaid text
+- `<tile>.3mf` with all parts as separate objects (`<tile>_parts.3mf` without the terrain when the terrain is textured)
 
 ### Multi-Material Printing
 
-The addon exports terrain, buildings, roads, trails, and labels as separate STL files with a common origin. Import them into your slicer and they will align automatically, allowing you to assign different colors or materials to each layer.
+All parts of a tile share one coordinate frame, so they line up when imported together. The 3MF keeps them as separate objects so each can get its own filament. For full-colour terrain, open the textured OBJ in a slicer or tool that reads OBJ textures.
 
 ## Processing Pipeline
 
-1. **Import** — DEM loaded via BlenderGIS georaster importer
-2. **Subdivide** — Subdivision surface modifier applied for mesh detail
-3. **Apply modifiers** — Geometry baked to mesh
-4. **Extrude base** — Solid base created below terrain
-5. **Cut bottom** — Flat bottom cut at lowest elevation
-6. **Buildings** — CityJSON or shapefile buildings added (optional)
-7. **Roads** — Road geometry created and shrinkwrapped to terrain (optional)
-8. **Trails** — Trail geometry created and shrinkwrapped to terrain (optional)
-9. **Text** — Filename and north arrow debossed on bottom
-10. **Alignment cutouts** — Bowtie registration features cut into edges (optional)
-11. **Mounting holes** — Cylindrical holes cut near corners (optional)
-12. **Scale & Export** — Model scaled to target print width and exported as STL
+1. **Import**: DEM loaded via BlenderGIS georaster importer, then subdivided and baked to a mesh
+2. **Extrude and cut**: solid base extruded, then cut flat (shared elevation in a batch)
+3. **Overlays**: buildings, roads, trails, runways, water, fence, road labels (optional)
+4. **Mounting holes**: drilled to 10 mm or less, keeping 2 mm of cover under the terrain
+5. **Trunk base**: edge wall, taper, rounded trunk, hollow cells where the tile is tall enough, inlaid filename and compass letters
+6. **Imagery**: satellite texture baked for the tile (optional)
+7. **Scale and export**: scaled to the target width; STLs, textured OBJ/GLB and the 3MF bundle written to the tile's folder
 
 ## Configuration Reference
 
 | Parameter | Default | Description |
 |---|---|---|
-| Output Width | 200mm | Target width of the printed tile |
+| Output Width | 200 mm | Target width of the printed tile |
 | Subdivision Levels | 11 | Mesh detail (higher = more RAM) |
-| Base Thickness | 7000m | Solid base depth (in source CRS units) |
-| Cutout Size | 5mm | Bowtie triangle base width |
-| Cutout Depth | 3mm | Depth of alignment cutouts |
-| Mounting Hole Diameter | 3mm | Diameter of corner mounting holes |
-| Building Height | 12m | Extrusion height for shapefile buildings |
-| Road Width | 40m | Buffer width for road lines |
+| Trunk Base | On | Tapered trunk instead of a full-width box |
+| Edge Wall | 2.5 mm | Straight wall at the tile edge before the taper |
+| Trunk Taper | 10° | How much the trunk leans inward going up |
+| Hollow Base | Auto | Hollow cells on tall tiles, solid on shallow ones |
+| Mounting Hole Diameter | 3 mm | Hole diameter |
+| Mounting Hole Depth | 10 mm | Reduced automatically if it would break into the terrain |
+| Base Below Lowest Point | 3 mm | Distance from the lowest terrain point to the flat bottom |
+| Label Height | 6 mm | Digit height for the inlaid filename; shrinks to fit the wall |
+| Road / Trail Width | 1.2 / 0.8 mm | Overlay widths at print size (meters or feet also accepted) |
+| Building Height | 12 m | Extrusion height for shapefile buildings |
+| Texture Size | 4096 px | Satellite texture width per tile |
+| Preview Triangles per Tile | 200,000 | Terrain detail in the batch preview |
 
 ## Known Limitations
 
 - Requires BlenderGIS for DEM import — the addon does not include its own raster reader
-- Boolean operations (text deboss, alignment cutouts) can occasionally fail on very complex meshes — the addon uses the EXACT solver to mitigate this
+- Boolean operations can occasionally fail on very complex meshes; the addon tries the Manifold, Exact and Fast solvers in turn and reports when one does nothing
+- The built-in projections cover UTM, Colorado State Plane and Web Mercator; NAD83(HARN) is treated without a datum shift (about 1 m)
+- Bowtie alignment cutouts are skipped when the trunk base is on
 - Very high subdivision levels (13+) may require 128GB+ RAM and take significant processing time
 - CityJSON import expects coordinates in the same CRS as the DEM
+
+## Tests
+
+Headless checks run with Blender's Python module (`pip install bpy`). See [tests/README.md](tests/README.md).
 
 ## License
 
