@@ -2,7 +2,12 @@
 DEM to 3D Print STL - HIGH PERFORMANCE VERSION
 Optimized for systems with massive RAM (64GB+)
 
-Version: 9.6 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+Version: 9.7 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
+- NEW (9.7): Every real-world size (road/trail/runway/fence/water widths,
+  heights, depths, building sizes, labels) has a unit menu: m, ft or mm on
+  the print; switching converts the number. New print-friendly defaults.
+- NEW (9.7): Adaptive hollow cells (quadtree): one big cell where the roof
+  fits, split in four where it doesn't, down to Min Cell Size.
 - FIX (9.6): Auto cut measured the lowest point after the base was
   extruded, so it cut below the extrusion and nothing was removed (507 mm
   tall tiles). It now uses the terrain surface.
@@ -59,7 +64,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 6, 0),
+    "version": (9, 7, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -952,6 +957,152 @@ def bundle_folder(folder, only_tile=None):
     return written
 
 
+# ===========================================================================
+# Lengths with selectable units (v9.7)
+# ---------------------------------------------------------------------------
+# Every real-world size (road width, building height, ...) has a unit menu:
+# meters, feet, or millimeters on the finished print. Switching the unit
+# converts the number. Processing reads them through _LengthsInMeters, so the
+# rest of the code keeps working in meters.
+# Values live in "<name>_len"; the old "<name>" properties (always meters)
+# are kept only so older .blend files still load.
+# ===========================================================================
+
+LENGTH_UNIT_ITEMS = [
+    ('M', "m", "Meters, real-world size"),
+    ('FT', "ft", "Feet, real-world size"),
+    ('MM', "mm print", "Millimeters on the finished print"),
+]
+_UNIT_TO_M = {'M': 1.0, 'FT': 0.3048}
+
+# name: (label, default value, default unit, description)
+LENGTH_SPECS = {
+    "extrude_depth": ("Base Thickness", 7000.0, 'M',
+                      "How far the terrain is extruded down before the flat cut; only needs to "
+                      "exceed the relief"),
+    "building_height": ("Building Height", 12.0, 'M', "Height of shapefile buildings above the ground"),
+    "building_depth": ("Building Depth", 1.5, 'MM', "How far buildings extend below the terrain surface"),
+    "road_width": ("Road Width", 1.2, 'MM', "Width of roads"),
+    "road_height": ("Road Height", 0.6, 'MM', "How far roads stand above the terrain"),
+    "road_depth": ("Road Depth", 1.5, 'MM', "How far roads extend below the terrain surface"),
+    "road_label_size": ("Label Size", 3.0, 'MM', "Size of road name text"),
+    "road_label_height": ("Label Height", 0.4, 'MM', "How far road names stand above the road"),
+    "road_label_min_length": ("Min Road Length", 100.0, 'M', "Shorter roads get no name label"),
+    "trail_width": ("Trail Width", 0.8, 'MM', "Width of trails"),
+    "trail_height": ("Trail Height", 0.4, 'MM', "How far trails stand above the terrain"),
+    "trail_depth": ("Trail Depth", 1.5, 'MM', "How far trails extend below the terrain surface"),
+    "runway_width": ("Runway Width", 45.0, 'M', "Width of runways"),
+    "runway_height": ("Runway Height", 0.4, 'MM', "How far runways stand above the terrain"),
+    "runway_depth": ("Runway Depth", 1.5, 'MM', "How far runways extend below the terrain surface"),
+    "taxiway_width": ("Taxiway Width", 23.0, 'M', "Width of taxiways"),
+    "taxiway_height": ("Taxiway Height", 0.4, 'MM', "How far taxiways stand above the terrain"),
+    "taxiway_depth": ("Taxiway Depth", 1.5, 'MM', "How far taxiways extend below the terrain surface"),
+    "fence_width": ("Fence Width", 0.8, 'MM', "Width of the boundary fence"),
+    "fence_height": ("Fence Height", 1.5, 'MM', "How far the fence stands above the terrain"),
+    "fence_depth": ("Fence Depth", 1.5, 'MM', "How far the fence extends below the terrain surface"),
+    "water_height": ("Water Height", 0.4, 'MM', "How far water surfaces stand above the terrain"),
+    "water_depth": ("Water Depth", 1.5, 'MM', "How far water bodies extend below the terrain surface"),
+    "hybrid_overlap_distance": ("Overlap Distance", 15.0, 'M',
+                                "Overlap used when combining building sources"),
+}
+
+
+def _crs_unit_m(epsg):
+    """Meters per CRS unit for the coordinate systems this add-on knows."""
+    k = _crs_kind(epsg) if epsg else None
+    if k is None:
+        return None
+    if k[0] == "lcc":
+        return k[2]
+    if k[0] == "geog":
+        return None
+    return 1.0
+
+
+def _estimate_m_per_mm(props):
+    """Ground meters per millimeter of print, from the DEM file's header (used
+    only to convert numbers in the panel when switching to or from mm)."""
+    path = bpy.path.abspath(props.dem_file) if props.dem_file else ""
+    if not (path and os.path.isfile(path)):
+        folder = bpy.path.abspath(props.batch_folder) if props.batch_folder else ""
+        if folder and os.path.isdir(folder):
+            tifs = [f for f in sorted(os.listdir(folder)) if f.lower().endswith((".tif", ".tiff"))]
+            path = os.path.join(folder, tifs[0]) if tifs else ""
+    if not (path and os.path.isfile(path)):
+        return None
+    try:
+        hdr = read_geotiff_header(path)
+    except Exception:
+        return None
+    epsg = None
+    s = props.raster_crs.strip().upper().replace("EPSG:", "")
+    if s.isdigit():
+        epsg = int(s)
+    elif hdr.get("epsg"):
+        epsg = hdr["epsg"]
+    unit = _crs_unit_m(epsg)
+    if unit is None:
+        return None
+    return hdr["width"] * hdr["sx"] * unit / props.output_width
+
+
+def _make_unit_update(name):
+    def update(self, context):
+        old = getattr(self, name + "_unit_prev") or 'M'
+        new = getattr(self, name + "_unit")
+        if old == new:
+            return
+        v = getattr(self, name + "_len")
+        mpm = _estimate_m_per_mm(self) if 'MM' in (old, new) else None
+        if 'MM' in (old, new) and not mpm:
+            print(f"  {name}: can't convert to/from print mm until a DEM file (or batch folder) "
+                  f"is set; the number was left as is")
+            setattr(self, name + "_unit_prev", new)
+            return
+        meters = v * mpm if old == 'MM' else v * _UNIT_TO_M[old]
+        setattr(self, name + "_len", meters / mpm if new == 'MM' else meters / _UNIT_TO_M[new])
+        setattr(self, name + "_unit_prev", new)
+    return update
+
+
+def _add_length_properties(cls):
+    for name, (label, default, unit, desc) in LENGTH_SPECS.items():
+        cls.__annotations__[name + "_len"] = FloatProperty(
+            name=label, description=desc, default=default, min=0.0, precision=2)
+        cls.__annotations__[name + "_unit"] = EnumProperty(
+            name="Unit", description="Unit for " + label.lower(), items=LENGTH_UNIT_ITEMS,
+            default=unit, update=_make_unit_update(name))
+        cls.__annotations__[name + "_unit_prev"] = StringProperty(default=unit, options={'HIDDEN'})
+
+
+class _LengthsInMeters:
+    """Read-through view of the settings that returns every length in
+    LENGTH_SPECS in meters, whatever unit it is set in. Everything else (and
+    every assignment) passes straight through to the real settings."""
+
+    def __init__(self, props, m_per_mm):
+        object.__setattr__(self, "_p", props)
+        object.__setattr__(self, "_mpm", m_per_mm)
+
+    def __getattr__(self, name):
+        p = object.__getattribute__(self, "_p")
+        if name in LENGTH_SPECS:
+            v = getattr(p, name + "_len")
+            u = getattr(p, name + "_unit")
+            return v * object.__getattribute__(self, "_mpm") if u == 'MM' else v * _UNIT_TO_M[u]
+        return getattr(p, name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_p"), name, value)
+
+
+def _draw_length(layout, props, name):
+    row = layout.row(align=True)
+    row.prop(props, name + "_len")
+    row.prop(props, name + "_unit", text="")
+
+
+
 class DEMPrintProperties(PropertyGroup):
     """Properties for DEM processing"""
     
@@ -1314,6 +1465,15 @@ class DEMPrintProperties(PropertyGroup):
         default=1.6,
         min=0.8,
         max=6.0
+    )
+    
+    cell_min_size: FloatProperty(
+        name="Min Cell Size (mm)",
+        description="Smallest hollow cell. Cells start as one big cavity and are split in "
+                    "four wherever the roof doesn't fit under the terrain, down to this size",
+        default=12.0,
+        min=6.0,
+        max=100.0
     )
     
     cell_roof_angle: FloatProperty(
@@ -1730,6 +1890,9 @@ class DEMPrintProperties(PropertyGroup):
     )
 
 
+
+_add_length_properties(DEMPrintProperties)
+
 class DEMPRINT_OT_Process(Operator):
     """Process DEM to 3D printable STL - HIGH PERFORMANCE"""
     bl_idname = "demprint.process"
@@ -1781,7 +1944,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.6")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.7")
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -1828,6 +1991,12 @@ class DEMPRINT_OT_Process(Operator):
                 print(f"✓ DEM units: {self._unit_label}")
             
             print(f"✓ Imported: {dem_width:.0f}×{dem_height:.0f} {self._unit_label}")
+            
+            # From here on, every length setting reads in meters, whatever unit
+            # it is set in (mm on the print use this tile's actual scale).
+            _m_per_mm = (dem_width / self._unit_scale) / props.output_width
+            props = _LengthsInMeters(props, _m_per_mm)
+            print(f"  Print scale: 1 mm = {_m_per_mm:.2f} m ({_m_per_mm / 0.3048:.2f} ft)")
             
             # Step 2: Set subdivision
             self._step(f"Step 2/11: Setting subdivision (level {props.subdivision_levels})...")
@@ -6127,7 +6296,7 @@ class DEMPRINT_OT_Process(Operator):
         road_curve.data.bevel_mode = 'OBJECT'
         road_curve.data.bevel_object = bevel_obj
         road_curve.data.use_fill_caps = True
-        print(f"  Applied {props.road_width}m x {props.road_height + props.road_depth}m profile")
+        print(f"  Applied {props.road_width:.2f}m x {props.road_height + props.road_depth:.2f}m profile")
         
         # Convert back to mesh
         bpy.ops.object.select_all(action='DESELECT')
@@ -6512,7 +6681,7 @@ class DEMPRINT_OT_Process(Operator):
         trail_curve.data.bevel_mode = 'OBJECT'
         trail_curve.data.bevel_object = bevel_obj
         trail_curve.data.use_fill_caps = True
-        print(f"  Applied {width}m x {height + depth}m profile")
+        print(f"  Applied {width:.2f}m x {height + depth:.2f}m profile")
         
         # Convert back to mesh
         bpy.ops.object.select_all(action='DESELECT')
@@ -7797,71 +7966,85 @@ class DEMPRINT_OT_Process(Operator):
         holes = [(min_x + hx, min_y + hy), (max_x - hx, min_y + hy),
                  (min_x + hx, max_y - hy), (max_x - hx, max_y - hy)]
 
-        def cell_layout(target):
-            """Cells along one axis: list of (lo, hi) for a target size."""
-            def axis(c, half):
-                span = 2.0 * half
-                n = max(1, int(round((span + rib) / (target + rib))))
-                w = (span - (n - 1) * rib) / n
-                lo = c - half
-                return [(lo + a * (w + rib), lo + a * (w + rib) + w) for a in range(n)]
-            return axis(cx, ihx), axis(cy, ihy)
+        def cell_roof(X, Y, U, d_in, d_boss, rect):
+            """Roof base height z0 for one cell (None if it has no interior),
+            plus the in-cell mask and distance-to-wall used for the roof."""
+            x0, x1, y0, y1 = rect
+            d = np.minimum.reduce([X - x0, x1 - X, Y - y0, y1 - Y, d_in, d_boss])
+            m = d > 0
+            if not m.any():
+                return None, m, d
+            return float(np.min(U[m] - d[m] * cot_r)), m, d
 
-        def cell_roofs(X, Y, T, cells_x, cells_y):
-            """Per-point roof height C (or -inf) for a cell layout."""
-            U = T - roof_skin
-            U = np.where(np.isnan(U), -np.inf, U)
-            d_in = -sdf_rrect(X, Y, ihx, ihy, ir)
-            d_boss = np.min(np.stack([np.hypot(X - hxx, Y - hyy) - boss_r
-                                      for hxx, hyy in holes]), axis=0)
-            C = np.full(X.shape, -np.inf)
-            n_hollow = 0
-            for (x0, x1) in cells_x:
-                for (y0, y1) in cells_y:
-                    d = np.minimum.reduce([X - x0, x1 - X, Y - y0, y1 - Y, d_in, d_boss])
-                    m = d > 0
-                    if not m.any():
-                        continue
-                    z0 = np.min(U[m] - d[m] * cot_r)
-                    if z0 - base_z < min_cav:
-                        continue
-                    C[m] = z0 + d[m] * cot_r
-                    n_hollow += 1
-            return C, n_hollow
-
-        best = None
+        # Adaptive cells (quadtree), like adaptive cubic infill: try one cell
+        # over the whole trunk; if its pointed roof fits under the terrain with
+        # at least min_cav of straight wall, keep it, otherwise split it in
+        # four (or in two, along the long side of a long node) and try again,
+        # down to props.cell_min_size. Nodes that never fit stay solid.
+        cells = []
         if props.trunk_hollow == 'AUTO' and ihx > 5 * k and ihy > 5 * k:
             X0, Y0 = np.meshgrid(xs0, ys0)
-            T0i = np.where(np.isnan(T0), np.nan, T0)
-            for target_mm in (15, 20, 25, 30, 40, 50, 60, 80, 120, 200):
-                cxs, cys = cell_layout(target_mm * k)
-                C, nh = cell_roofs(X0, Y0, T0i, cxs, cys)
-                vol = float(np.sum(np.maximum(C - base_z, 0.0))) * step * step / k ** 3
-                if best is None or vol > best[0]:
-                    best = (vol, target_mm, cxs, cys, nh)
-            if best and best[0] >= 2000.0:   # mm^3; below this it isn't worth it
-                print(f"  Hollow cells: {len(best[2])} x {len(best[3])} grid "
-                      f"(~{best[1]} mm cells), {best[4]} hollowed, "
-                      f"~{best[0]/1000:.0f} cm3 removed")
+            U0 = np.where(np.isnan(T0), -np.inf, T0 - roof_skin)
+            d_in0 = -sdf_rrect(X0, Y0, ihx, ihy, ir)
+            d_boss0 = np.min(np.stack([np.hypot(X0 - hxx, Y0 - hyy) - boss_r
+                                       for hxx, hyy in holes]), axis=0)
+            root = (cx - ihx, cx + ihx, cy - ihy, cy + ihy)
+            min_node = max(props.cell_min_size * k, 4 * rib)
+
+            def cell_rect(node):
+                x0, x1, y0, y1 = node
+                h = rib / 2.0
+                return (x0 + (h if x0 > root[0] + 1e-9 else 0.0),
+                        x1 - (h if x1 < root[1] - 1e-9 else 0.0),
+                        y0 + (h if y0 > root[2] + 1e-9 else 0.0),
+                        y1 - (h if y1 < root[3] - 1e-9 else 0.0))
+
+            def visit(node):
+                rect = cell_rect(node)
+                # only the coarse-grid window around this node
+                i0 = max(int(np.searchsorted(xs0, rect[0])) - 1, 0)
+                i1 = min(int(np.searchsorted(xs0, rect[1])) + 1, len(xs0))
+                j0 = max(int(np.searchsorted(ys0, rect[2])) - 1, 0)
+                j1 = min(int(np.searchsorted(ys0, rect[3])) + 1, len(ys0))
+                win = (slice(j0, j1), slice(i0, i1))
+                z0, _m, _d = cell_roof(X0[win], Y0[win], U0[win], d_in0[win], d_boss0[win], rect)
+                if z0 is not None and z0 - base_z >= min_cav:
+                    cells.append(rect)
+                    return
+                x0, x1, y0, y1 = node
+                w, h = x1 - x0, y1 - y0
+                split_x = w / 2.0 >= min_node and w >= 0.67 * h
+                split_y = h / 2.0 >= min_node and h >= 0.67 * w
+                if not (split_x or split_y):
+                    return                      # too small to split: stays solid
+                xm, ym = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                xsp = [(x0, xm), (xm, x1)] if split_x else [(x0, x1)]
+                ysp = [(y0, ym), (ym, y1)] if split_y else [(y0, y1)]
+                for (a, b) in xsp:
+                    for (c, d) in ysp:
+                        visit((a, b, c, d))
+
+            visit(root)
+            if cells:
+                sizes = sorted(set(round(max(r[1] - r[0], r[3] - r[2]) / k) for r in cells), reverse=True)
+                print(f"  Hollow cells: {len(cells)} (sizes {', '.join(f'{s} mm' for s in sizes)})")
             else:
                 print("  Hollow cells: tile too shallow for any to fit; trunk stays solid")
-                best = None
-        cells_x, cells_y = (best[2], best[3]) if best else ([], [])
 
         # ---------------------------------------------------------------
         # Final grid: coarse grid plus exact break lines
         # ---------------------------------------------------------------
-        def axis_lines(lo, hi, inset, cells):
+        def axis_lines(lo, hi, inset, bounds):
             special = [lo, hi, lo + inset, hi - inset]
-            for (a, b) in cells:
+            for (a, b) in bounds:
                 special += [a, a + eps, b - eps, b]
             uni = np.arange(lo - out, hi + out + step * 0.5, step)
             sp = np.array(sorted(set(special)))
             keep = [u for u in uni if np.min(np.abs(sp - u)) > eps * 1.5]
             return np.array(sorted(keep + list(sp)))
 
-        xs = axis_lines(min_x, max_x, ix, cells_x)
-        ys = axis_lines(min_y, max_y, iy, cells_y)
+        xs = axis_lines(min_x, max_x, ix, [(r[0], r[1]) for r in cells])
+        ys = axis_lines(min_y, max_y, iy, [(r[2], r[3]) for r in cells])
         nx, ny = len(xs), len(ys)
 
         # Terrain at the final grid: bilinear from the coarse samples
@@ -7934,8 +8117,16 @@ class DEMPRINT_OT_Process(Operator):
             print(f"  Skin limit applied at {int(clamped.sum()):,} points (terrain dips near an edge)")
         L = np.maximum(L, deep)
 
-        if cells_x:
-            C, _nh = cell_roofs(X, Y, T, cells_x, cells_y)
+        if cells:
+            U = np.where(np.isfinite(T), T - roof_skin, -np.inf)
+            d_in = -sdf_rrect(X, Y, ihx, ihy, ir)
+            d_boss = np.min(np.stack([np.hypot(X - hxx, Y - hyy) - boss_r
+                                      for hxx, hyy in holes]), axis=0)
+            C = np.full(X.shape, -np.inf)
+            for rect in cells:
+                z0, m, d = cell_roof(X, Y, U, d_in, d_boss, rect)
+                if z0 is not None:
+                    C[m] = z0 + d[m] * cot_r
             L = np.maximum(L, C)
 
         # ---------------------------------------------------------------
@@ -7958,7 +8149,7 @@ class DEMPRINT_OT_Process(Operator):
         # With no cells, the middle of the trunk is flat: one polygon instead
         # of thousands of triangles keeps the boolean fast.
         flat = None
-        if not cells_x:
+        if not cells:
             c = 0.3 * R0 + eps
             fx = [i for i in range(nx) if min_x + ix + c <= xs[i] <= max_x - ix - c]
             fy = [j for j in range(ny) if min_y + iy + c <= ys[j] <= max_y - iy - c]
@@ -8866,7 +9057,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         # Base
         box = layout.box()
         box.label(text="Base:", icon='MESH_CUBE')
-        box.prop(props, "extrude_depth")
+        _draw_length(box, props, "extrude_depth")
         box.prop(props, "auto_cut_elevation")
         if props.auto_cut_elevation:
             box.prop(props, "base_below_lowest")
@@ -8886,6 +9077,7 @@ class DEMPRINT_PT_MainPanel(Panel):
             if props.trunk_hollow == 'AUTO':
                 box.prop(props, "trunk_wall")
                 box.prop(props, "cell_rib")
+                box.prop(props, "cell_min_size")
                 box.prop(props, "cell_roof_angle")
             inset = (props.output_width * props.mounting_hole_inset / 100.0
                      - props.mounting_hole_diameter / 2.0 - props.trunk_hole_margin)
@@ -8945,14 +9137,14 @@ class DEMPRINT_PT_MainPanel(Panel):
             
             if props.building_source == 'SHAPEFILE':
                 box.prop(props, "building_shapefile", text="Shapefile")
-                box.prop(props, "building_height")
-                box.prop(props, "building_depth")
+                _draw_length(box, props, "building_height")
+                _draw_length(box, props, "building_depth")
                 box.label(text="2D footprints extruded to height", icon='INFO')
             
             elif props.building_source == 'CITYJSON':
                 box.prop(props, "building_cityjson", text="CityJSON")
                 box.prop(props, "cityjson_use_lod", text="LoD")
-                box.prop(props, "building_depth", text="Extend Below")
+                _draw_length(box, props, "building_depth")
                 box.prop(props, "cityjson_height_exaggeration", text="Height Exag.")
                 box.label(text="3D LoD2 buildings with roof shapes", icon='INFO')
             
@@ -8960,10 +9152,10 @@ class DEMPRINT_PT_MainPanel(Panel):
                 box.prop(props, "building_cityjson", text="CityJSON")
                 box.prop(props, "cityjson_use_lod", text="LoD")
                 box.prop(props, "building_shapefile", text="Shapefile")
-                box.prop(props, "building_height", text="Shapefile Height")
-                box.prop(props, "building_depth")
+                _draw_length(box, props, "building_height")
+                _draw_length(box, props, "building_depth")
                 box.prop(props, "cityjson_height_exaggeration", text="CityJSON Height Exag.")
-                box.prop(props, "hybrid_overlap_distance")
+                _draw_length(box, props, "hybrid_overlap_distance")
                 box.label(text="CityJSON LoD2 + shapefile gap-fill", icon='INFO')
             
             box.label(text="Exported as separate STL", icon='EXPORT')
@@ -8988,16 +9180,16 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_roads")
         if props.add_roads:
             box.prop(props, "road_shapefile", text="Shapefile")
-            box.prop(props, "road_width")
-            box.prop(props, "road_height")
-            box.prop(props, "road_depth")
+            _draw_length(box, props, "road_width")
+            _draw_length(box, props, "road_height")
+            _draw_length(box, props, "road_depth")
             box.label(text="Exported as separate STL", icon='INFO')
             box.separator()
             box.prop(props, "add_road_labels")
             if props.add_road_labels:
-                box.prop(props, "road_label_size")
-                box.prop(props, "road_label_height")
-                box.prop(props, "road_label_min_length")
+                _draw_length(box, props, "road_label_size")
+                _draw_length(box, props, "road_label_height")
+                _draw_length(box, props, "road_label_min_length")
                 box.label(text="Labels exported as separate STL", icon='INFO')
         
         # Trails
@@ -9006,9 +9198,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_trails")
         if props.add_trails:
             box.prop(props, "trail_shapefile", text="Shapefile")
-            box.prop(props, "trail_width")
-            box.prop(props, "trail_height")
-            box.prop(props, "trail_depth")
+            _draw_length(box, props, "trail_width")
+            _draw_length(box, props, "trail_height")
+            _draw_length(box, props, "trail_depth")
             box.label(text="Exported as separate STL", icon='INFO')
         
         # Runways
@@ -9017,9 +9209,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_runways")
         if props.add_runways:
             box.prop(props, "runway_shapefile", text="Shapefile")
-            box.prop(props, "runway_width")
-            box.prop(props, "runway_height")
-            box.prop(props, "runway_depth")
+            _draw_length(box, props, "runway_width")
+            _draw_length(box, props, "runway_height")
+            _draw_length(box, props, "runway_depth")
             box.label(text="Exported as separate STL", icon='INFO')
         
         # Taxiways
@@ -9028,9 +9220,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_taxiways")
         if props.add_taxiways:
             box.prop(props, "taxiway_shapefile", text="Shapefile")
-            box.prop(props, "taxiway_width")
-            box.prop(props, "taxiway_height")
-            box.prop(props, "taxiway_depth")
+            _draw_length(box, props, "taxiway_width")
+            _draw_length(box, props, "taxiway_height")
+            _draw_length(box, props, "taxiway_depth")
             box.label(text="Exported as separate STL", icon='INFO')
         
         # Border Fence (polygon perimeter or line shapefile)
@@ -9039,9 +9231,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_fence")
         if props.add_fence:
             box.prop(props, "fence_shapefile", text="Shapefile")
-            box.prop(props, "fence_width")
-            box.prop(props, "fence_height")
-            box.prop(props, "fence_depth")
+            _draw_length(box, props, "fence_width")
+            _draw_length(box, props, "fence_height")
+            _draw_length(box, props, "fence_depth")
             box.label(text="Polygon perimeter or line input", icon='INFO')
             box.label(text="Exported as separate STL", icon='INFO')
         
@@ -9051,8 +9243,8 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_water")
         if props.add_water:
             box.prop(props, "water_shapefile", text="Shapefile")
-            box.prop(props, "water_height")
-            box.prop(props, "water_depth")
+            _draw_length(box, props, "water_height")
+            _draw_length(box, props, "water_depth")
             box.label(text="Exported as separate STL", icon='EXPORT')
         
         # Boundary Clip
@@ -9472,7 +9664,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.6")
+    print("DEM to 3D Print STL v9.7")
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
