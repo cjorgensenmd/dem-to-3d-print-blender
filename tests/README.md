@@ -20,3 +20,9 @@ Built-in 3MF bundling (v9.5):
 - `ROADS=1 python3 e2e/run_batch.py` adds a road shapefile (`shp/roads.shp`, EPSG:3857) so each tile gets several parts.
 - `e2e/check_3mf.py out` parses every 3MF and compares each object's triangle count and bounding box with its STL.
 - An 8.4M-triangle terrain STL bundled in about 34 s with a peak of 3 GB of memory.
+
+Water, streams, buildings and bridges (v9.11 to v9.15):
+- `e2e/make_water.py` writes test water (a river, an island, a reversed ring, a lake, a pond), streams and buildings; `WATER=1 BUILDINGS=1 python3 e2e/run_batch.py` builds them.
+- `OSM13=1 python3 e2e/run_batch.py` runs against layers in the Terrain Tile Prep v1.3 layout (`highway`, `bridge`, `waterway`, `level` fields and per-tile folders); point the paths in `run_batch.py` at your copy.
+- `e2e/check_edge_contact.py` and `e2e/plot_edge_section.py` check that neighbouring tiles meet at the seams.
+- `e2e/check_3mf_v914.py` checks the one-assembly 3MF: parts, colour groups and the build-plate transform.
