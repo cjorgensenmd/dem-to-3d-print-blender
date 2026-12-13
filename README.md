@@ -46,7 +46,7 @@ The work is split between two free programs:
 
 You need QGIS 3.34 or newer (QGIS 4 works too). The plugin needs no extra Python packages.
 
-1. Zip the `qgis_plugin/terrain_tile_prep` folder, so the zip holds a `terrain_tile_prep/` folder at its top. You can also download `terrain_tile_prep.zip` from a release when one is attached.
+1. Download [`qgis_plugin/terrain_tile_prep.zip`](qgis_plugin/terrain_tile_prep.zip). (After changing the source in `qgis_plugin/terrain_tile_prep/`, zip that folder yourself so the zip holds `terrain_tile_prep/` at its top.)
 2. In QGIS, open **Plugins > Manage and Install Plugins > Install from ZIP**, pick the zip and click **Install Plugin**.
 3. Open the plugin from its toolbar icon or **Raster > Terrain Tile Prep**. It opens as a dock panel.
 
@@ -329,7 +329,8 @@ The main settings and their defaults. Hover over any setting in Blender for its 
 | Path | Contents |
 |---|---|
 | `dem_to_3d_print.py` | The Blender add-on (single file) |
-| `qgis_plugin/terrain_tile_prep/` | The QGIS plugin |
+| `qgis_plugin/terrain_tile_prep/` | The QGIS plugin source (v1.3.1) |
+| `qgis_plugin/terrain_tile_prep.zip` | The same plugin, ready for QGIS's Install from ZIP |
 | `tests/` | Headless checks run with Blender's Python module; see [tests/README.md](tests/README.md) |
 | `20mm bowtie.STEP` | Bowtie connector for the optional alignment cutouts |
 

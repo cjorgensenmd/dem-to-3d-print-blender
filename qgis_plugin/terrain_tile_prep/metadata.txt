@@ -1,0 +1,18 @@
+[general]
+name=Terrain Tile Prep
+qgisMinimumVersion=3.34
+qgisMaximumVersion=4.99
+description=Builds DEM tiles, per-tile imagery and OpenStreetMap shapefiles for 3D-printed terrain, ready for the DEM to 3D Print Blender add-on.
+about=Pick an area anywhere on Earth, choose a tile size, and the plugin downloads elevation (Copernicus GLO-30/90 worldwide, USGS 3DEP in the US, or your own rasters), reprojects it to the area's UTM zone, cuts it into tiles on exact pixel boundaries, fetches imagery for each tile (Esri World Imagery, USGS NAIP, any XYZ source or your own raster) and OpenStreetMap roads, trails, runways, taxiways, water and buildings as shapefiles. Writes a README with the exact settings to enter in Blender.
+version=1.3.1
+changelog=1.3.1: A Geofabrik cut-out made by an older version is cut again instead of reused; one failing OSM layer no longer stops the others. 1.3.0: Add-on suggestions: streams in README and loader, relative paths and output_dir in project.json; water repaired, typed (rivers found from centrelines), merged and given a lake level, lakes optionally flattened in the DEM; tunnels and culverts left out, bridges flagged; building height/levels in metres, duplicates and unprintable footprints removed; per-tile OSM copies. 1.2.0: Columns x rows grid sized to fit the area or the DEM's data; suggested imagery size from nozzle width and source resolution; OSM falls back to a Geofabrik regional extract when Overpass is busy; Overpass error pages decoded; maps.mail.ru removed (untrusted certificate). 1.1.0: Fit tiles to DEM; area from a layer; pixel size follows the source; layers appear on the map as they're made; one cached Overpass request with working mirrors; an OSM failure no longer stops the run; elevation units read from the file.
+author=Chris Jorgensen
+email=
+tracker=https://github.com/cjorgensenmd/dem-to-3d-print-blender/issues
+repository=https://github.com/cjorgensenmd/dem-to-3d-print-blender
+tags=dem,elevation,3d printing,terrain,tiles,openstreetmap,overpass,copernicus,3dep,imagery,blender
+category=Raster
+icon=icon.svg
+experimental=False
+deprecated=False
+hasProcessingProvider=no
