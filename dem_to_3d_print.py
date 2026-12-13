@@ -21,9 +21,9 @@ Version: 9.8 High-RAM - Blender 4.5+ compatible (including Blender 5.0+)
 - FIX (9.6): Shapefile segments that cross a tile with both ends outside
   are kept. Each step prints its time in the console.
 - NEW (9.5): Each tile's files go in their own subfolder. 3MF bundling is
-  built in (no external script) and runs after every tile. Textured mode:
-  with a textured terrain OBJ/GLB the 3MF leaves the terrain out and is named
-  <tile>_parts.3mf. "Re-bundle Output Folder" button for existing output.
+  built in (no external script) and runs after every tile. Since 9.14 the
+  3MF holds one object with a part per STL (and the textured terrain with its
+  colours), centred on the bed. "Re-bundle Output Folder" button.
 - NEW (9.4): Satellite texture. GeoTIFF orthophotos from a folder are
   reprojected onto the tile and baked into a texture on the terrain's
   upward-facing surface; exported as <tile>_terrain.obj/.mtl/.png (or GLB)
@@ -69,7 +69,7 @@ FEATURES:
 bl_info = {
     "name": "DEM to 3D Print STL (High-RAM)",
     "author": "Christopher Jorgensen",
-    "version": (9, 9, 2),
+    "version": (9, 15, 0),
     "blender": (4, 5, 0),
     "location": "View3D > Sidebar > DEM Print",
     "description": "High-performance DEM processing for systems with 64GB+ RAM - Blender 4.5+ and 5.0+ compatible",
@@ -851,15 +851,16 @@ def _same_bounds(obj, before, tol=1e-6):
 # ===========================================================================
 # 3MF bundling (built in since v9.5; replaces the external bundle_tile_stls.py)
 # ---------------------------------------------------------------------------
-# Each tile's STLs are packed into one .3mf in the tile's folder. Every STL
-# becomes its own object, at its exported position, so parts stay aligned and
-# can get their own filament in the slicer. Textured mode: when the tile has a
-# textured terrain (<tile>_terrain.obj or .glb), the terrain STL is left out
-# and the file is named <tile>_parts.3mf, to load next to the textured OBJ.
+# Each tile's parts are packed into one <tile>.3mf in the tile's folder: one
+# object whose parts (3MF components) are the terrain and every overlay, so
+# the slicer keeps them aligned and each part can get its own filament. A
+# textured terrain (<tile>_terrain.obj) goes in with per-triangle colours from
+# its vertex colours or texture (3MF colour group); overlays get a plain
+# colour. The object is centred on a 256 mm bed with its bottom at z = 0.
 # ===========================================================================
 
 BUNDLE_PART_SUFFIXES = ("terrain", "buildings", "roads", "trails", "runways", "taxiways",
-                        "fence", "water", "road_labels", "label")
+                        "fence", "water", "streams", "road_labels", "label")
 
 
 def _bundle_pattern():
@@ -901,9 +902,96 @@ def _read_stl_indexed(path):
     return v[first], inv.reshape(-1, 3).astype(np.int64)
 
 
-def _write_3mf(path, parts):
-    """Write parts [(name, verts, tris), ...] as separate objects in a 3MF."""
+def _read_png_rgb(path):
+    """Read an 8-bit RGB PNG written by write_png_rgb() (no row filters).
+    Returns (H, W, 3) uint8 or None."""
+    import struct, zlib
+    import numpy as np
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat = 8, []
+    w = h = None
+    while pos < len(data):
+        ln, = struct.unpack(">I", data[pos:pos + 4]); typ = data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB", body[:10])
+            if depth != 8 or ctype != 2:
+                return None
+        elif typ == b"IDAT":
+            idat.append(body)
+        pos += 12 + ln
+    raw = np.frombuffer(zlib.decompress(b"".join(idat)), dtype=np.uint8).reshape(h, 1 + w * 3)
+    if raw[:, 0].any():
+        return None            # filtered rows: not one of ours
+    return raw[:, 1:].reshape(h, w, 3)
+
+
+def _read_obj_mesh(path):
+    """Vertices, triangles and (if present) vertex colours of an OBJ.
+    Faces with more than three corners are fan-split (our exports are
+    already triangulated)."""
+    import numpy as np
+    with open(path, "rb") as f:
+        lines = f.read().split(b"\n")
+    vl = [l[2:] for l in lines if l.startswith(b"v ")]
+    fl = [l[2:].split() for l in lines if l.startswith(b"f ")]
+    del lines
+    first = vl[0].split() if vl else []
+    ncol = len(first)
+    V = np.array(b" ".join(vl).split(), dtype=np.float64).reshape(len(vl), ncol)
+    del vl
+    tris = []
+    for corners in fl:
+        idx = [int(c.split(b"/")[0]) for c in corners]
+        for k in range(1, len(idx) - 1):
+            tris.append((idx[0], idx[k], idx[k + 1]))
+    T = np.array(tris, dtype=np.int64)
+    T = np.where(T < 0, T + len(V), T - 1)
+    cols = V[:, 3:6] if ncol >= 6 else None
+    return V[:, :3].astype(np.float32), T, cols
+
+
+def _terrain_triangle_colors(V, T, vcols, png):
+    """One sRGB colour per triangle: the average of its vertex colours, or
+    the baked texture at its centre (photo on upward faces, the base-colour
+    strip elsewhere)."""
+    import numpy as np
+    if vcols is not None:
+        return np.clip(vcols[T].mean(axis=1) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    img = _read_png_rgb(png) if png and os.path.exists(png) else None
+    if img is None:
+        return None
+    H, N = img.shape[:2]
+    M = H - IMAGERY_PAD
+    P = V[T]
+    n = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0])
+    up = n[:, 2] > 0.01 * np.linalg.norm(n, axis=1)
+    c = P.mean(axis=1)
+    x0, x1 = V[:, 0].min(), V[:, 0].max(); y0, y1 = V[:, 1].min(), V[:, 1].max()
+    cu = np.clip(((c[:, 0] - x0) / (x1 - x0) * N).astype(np.int64), 0, N - 1)
+    rv = np.clip(((1 - (c[:, 1] - y0) / (y1 - y0)) * M).astype(np.int64), 0, M - 1)
+    out = img[rv, cu].copy()
+    out[~up] = img[H - 1, 0]
+    return out
+
+
+BED_CENTER = (128.0, 128.0)   # Bambu X1/P1/A1 bed centre; fits larger beds too
+
+
+def _write_3mf(path, parts, name="tile"):
+    """Write parts as ONE object with several parts (3MF components), so a
+    slicer keeps them aligned and each part can get its own filament.
+
+    parts: [(part name, verts, tris), ...] or (part name, verts, tris,
+    colors) where colors is an (n_tris, 3) uint8 array (per-triangle sRGB,
+    written as a 3MF colour group) or one (r, g, b) tuple for the part.
+    The object is placed with its footprint centred on BED_CENTER and its
+    bottom at z = 0."""
     import zipfile
+    import numpy as np
     content_types = ('<?xml version="1.0" encoding="UTF-8"?>\n'
                      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
                      '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
@@ -914,31 +1002,86 @@ def _write_3mf(path, parts):
             '  <Relationship Target="/3D/3dmodel.model" Id="rel-1" '
             'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
             '</Relationships>\n')
+    lo = np.min([p[1].min(axis=0) for p in parts], axis=0)
+    hi = np.max([p[1].max(axis=0) for p in parts], axis=0)
+    tx = BED_CENTER[0] - (lo[0] + hi[0]) / 2.0
+    ty = BED_CENTER[1] - (lo[1] + hi[1]) / 2.0
+    tz = -lo[2]
+    # colour groups: per-triangle palettes (quantised to 6 bits per channel)
+    # and one shared group for the single-colour parts
+    groups = []            # (group id, list of "#RRGGBB")
+    part_props = []        # per part: None | ("tri", gid, tri_index_array) | ("obj", gid, idx)
+    flat_cols = []
+    next_id = len(parts) + 2
+    for part in parts:
+        cols = part[3] if len(part) > 3 else None
+        if cols is None:
+            part_props.append(None)
+        elif isinstance(cols, tuple):
+            hexc = "#%02X%02X%02X" % tuple(int(c) for c in cols)
+            if hexc not in flat_cols:
+                flat_cols.append(hexc)
+            part_props.append(("obj", None, flat_cols.index(hexc)))
+        else:
+            q = (np.asarray(cols, dtype=np.uint8) >> 2).astype(np.int64)
+            key = (q[:, 0] << 12) | (q[:, 1] << 6) | q[:, 2]
+            uk, inv = np.unique(key, return_inverse=True)
+            r = ((uk >> 12) & 63) * 4 + 2; g = ((uk >> 6) & 63) * 4 + 2; b = (uk & 63) * 4 + 2
+            groups.append((next_id, ["#%02X%02X%02X" % c for c in zip(r, g, b)]))
+            part_props.append(("tri", next_id, inv.ravel()))
+            next_id += 1
+    flat_gid = next_id if flat_cols else None
     tmp = path + ".tmp"
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.writestr("[Content_Types].xml", content_types)
         zf.writestr("_rels/.rels", rels)
         with zf.open("3D/3dmodel.model", "w", force_zip64=True) as f:
-            w = lambda s: f.write(s.encode("utf-8"))
+            w = lambda s_: f.write(s_.encode("utf-8"))
             w('<?xml version="1.0" encoding="UTF-8"?>\n'
               '<model unit="millimeter" xml:lang="en-US" '
-              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+              'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
               ' <resources>\n')
-            for oid, (name, verts, tris) in enumerate(parts, start=1):
-                w(f'  <object id="{oid}" type="model" name="{name}">\n   <mesh>\n    <vertices>\n')
+            for gid, cl in groups:
+                w(f'  <m:colorgroup id="{gid}">\n')
+                w("".join(f'   <m:color color="{c}"/>\n' for c in cl))
+                w('  </m:colorgroup>\n')
+            if flat_gid:
+                w(f'  <m:colorgroup id="{flat_gid}">\n')
+                w("".join(f'   <m:color color="{c}"/>\n' for c in flat_cols))
+                w('  </m:colorgroup>\n')
+            for oid, (part, pp) in enumerate(zip(parts, part_props), start=1):
+                pname, verts, tris = part[0], part[1], part[2]
+                attr = ""
+                if pp and pp[0] == "tri":
+                    attr = f' pid="{pp[1]}" pindex="0"'
+                elif pp and pp[0] == "obj":
+                    attr = f' pid="{flat_gid}" pindex="{pp[2]}"'
+                w(f'  <object id="{oid}" type="model" name="{pname}"{attr}>\n   <mesh>\n    <vertices>\n')
                 vl = verts.tolist()
                 for i in range(0, len(vl), 100000):
                     w("".join('<vertex x="%.7g" y="%.7g" z="%.7g"/>\n' % tuple(r)
                               for r in vl[i:i + 100000]))
                 w('    </vertices>\n    <triangles>\n')
                 tl = tris.tolist()
-                for i in range(0, len(tl), 100000):
-                    w("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % tuple(r)
-                              for r in tl[i:i + 100000]))
+                if pp and pp[0] == "tri":
+                    gid, ci = pp[1], pp[2].tolist()
+                    for i in range(0, len(tl), 100000):
+                        w("".join('<triangle v1="%d" v2="%d" v3="%d" pid="%d" p1="%d"/>\n'
+                                  % (r[0], r[1], r[2], gid, c)
+                                  for r, c in zip(tl[i:i + 100000], ci[i:i + 100000])))
+                else:
+                    for i in range(0, len(tl), 100000):
+                        w("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % tuple(r)
+                                  for r in tl[i:i + 100000]))
                 w('    </triangles>\n   </mesh>\n  </object>\n')
-            w(' </resources>\n <build>\n')
+            aid = len(parts) + 1
+            w(f'  <object id="{aid}" type="model" name="{name}">\n   <components>\n')
             for oid in range(1, len(parts) + 1):
-                w(f'  <item objectid="{oid}"/>\n')
+                w(f'    <component objectid="{oid}"/>\n')
+            w('   </components>\n  </object>\n')
+            w(' </resources>\n <build>\n')
+            w(f'  <item objectid="{aid}" transform="1 0 0 0 1 0 0 0 1 {tx:.4f} {ty:.4f} {tz:.4f}"/>\n')
             w(' </build>\n</model>\n')
     os.replace(tmp, path)
 
@@ -960,27 +1103,31 @@ def bundle_folder(folder, only_tile=None):
         groups.setdefault(tile, []).append((m.group("part").lower(), os.path.join(folder, name)))
     written = []
     for tile, parts in sorted(groups.items()):
-        textured = any(os.path.exists(os.path.join(folder, f"{tile}_terrain{ext}"))
-                       for ext in (".obj", ".glb"))
+        obj_path = os.path.join(folder, f"{tile}_terrain.obj")
+        textured = os.path.exists(obj_path)
         if textured:
             parts = [p for p in parts if not p[0].startswith("terrain")]
-        if not parts:
-            print(f"  3MF: {tile} has only a textured terrain; nothing to bundle")
-            continue
         parts.sort(key=lambda p: (0 if p[0].startswith("terrain") else 1, p[0]))
-        out = os.path.join(folder, f"{tile}_parts.3mf" if textured else f"{tile}.3mf")
-        stale = os.path.join(folder, f"{tile}.3mf" if textured else f"{tile}_parts.3mf")
+        out = os.path.join(folder, f"{tile}.3mf")
+        stale = os.path.join(folder, f"{tile}_parts.3mf")
         t0 = time.time()
         loaded = []
+        if textured:
+            V, T, vc = _read_obj_mesh(obj_path)
+            tc = _terrain_triangle_colors(V, T, vc, os.path.join(folder, f"{tile}_terrain.png"))
+            loaded.append(("terrain", V, T, tc))
         for part, path in parts:
             v, t = _read_stl_indexed(path)
-            loaded.append((part, v, t))
-        _write_3mf(out, loaded)
+            col = PREVIEW_COLORS.get(part.split("_body")[0])
+            loaded.append((part, v, t, tuple(int(c * 255 + 0.5) for c in col) if col else None))
+        if not loaded:
+            continue
+        _write_3mf(out, loaded, name=tile)
         if os.path.exists(stale):
             os.remove(stale)
-        print(f"  3MF: {os.path.basename(out)} ({', '.join(p for p, *_ in loaded)}) "
+        print(f"  3MF: {os.path.basename(out)} ({', '.join(p[0] for p in loaded)}) "
               f"{os.path.getsize(out) / 1e6:.1f} MB in {time.time() - t0:.1f}s"
-              + ("  [textured: terrain is the OBJ]" if textured else ""))
+              + ("  [terrain from the OBJ, with its colours]" if textured else ""))
         written.append(out)
     return written
 
@@ -993,7 +1140,8 @@ PREVIEW_COLLECTION = "DEM Batch Result"
 PREVIEW_COLORS = {
     "terrain": (0.1, 0.3, 0.1), "buildings": (0.7, 0.1, 0.1), "roads": (0.05, 0.05, 0.05),
     "trails": (0.4, 0.25, 0.1), "runways": (0.2, 0.2, 0.2), "taxiways": (0.4, 0.4, 0.4),
-    "fence": (0.6, 0.6, 0.65), "water": (0.1, 0.3, 0.8), "road_labels": (1.0, 1.0, 1.0),
+    "fence": (0.6, 0.6, 0.65), "water": (0.1, 0.3, 0.8), "streams": (0.1, 0.3, 0.8),
+    "road_labels": (1.0, 1.0, 1.0),
     "label": (0.95, 0.95, 0.95),
 }
 
@@ -1176,6 +1324,24 @@ def _preview_material(part):
     return mat
 
 
+def _preview_texture_material(png):
+    """Material showing a baked terrain texture (for OBJs that carry their
+    colours on the vertices, which the viewport's texture mode can't show)."""
+    name = "Preview_" + os.path.basename(png)
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        img = bpy.data.images.load(png, check_existing=True)
+        img["dem_batch_preview"] = True
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED')
+        tn = nt.nodes.new('ShaderNodeTexImage')
+        tn.image = img
+        nt.links.new(tn.outputs['Color'], bsdf.inputs['Base Color'])
+    return mat
+
+
 def _import_with_blender(path):
     """Import an OBJ/GLB/STL with Blender's importer; returns the new mesh objects."""
     before = set(bpy.data.objects)
@@ -1256,7 +1422,14 @@ def show_batch_preview(context, root, stems=None, detail='PREVIEW', target_tris=
                     if not objs:
                         continue
                     src = objs[0]
-                    mat = src.data.materials[0] if src.data.materials else _preview_material(part)
+                    png = os.path.splitext(path)[0] + ".png"
+                    has_tex = any(n.type == 'TEX_IMAGE' and n.image
+                                  for m_ in src.data.materials if m_ and m_.node_tree
+                                  for n in m_.node_tree.nodes)
+                    if ext == ".obj" and not has_tex and os.path.exists(png):
+                        mat = _preview_texture_material(png)
+                    else:
+                        mat = src.data.materials[0] if src.data.materials else _preview_material(part)
                     if ext in (".obj", ".glb") and detail == 'PREVIEW':
                         V, T = _mesh_arrays_from_object(src)
                         xb = (float(V[:, 0].min()), float(V[:, 0].max()))
@@ -1279,6 +1452,15 @@ def show_batch_preview(context, root, stems=None, detail='PREVIEW', target_tris=
                             tcoll.objects.link(o)
                             o.name = label
                             total += len(o.data.polygons)
+                            if ext == ".obj" and not has_tex and os.path.exists(png) \
+                                    and not o.data.uv_layers:
+                                V_, _T = _mesh_arrays_from_object(o)
+                                size = _png_size(png)
+                                if size:
+                                    _preview_imagery_uvs(o.data, (float(V_[:, 0].min()), float(V_[:, 0].max())),
+                                                         (float(V_[:, 1].min()), float(V_[:, 1].max())), *size)
+                                    o.data.materials.clear()
+                                    o.data.materials.append(mat)
                         if ext in (".obj", ".glb"):
                             textured_any = True
                         continue
@@ -1317,6 +1499,360 @@ def show_batch_preview(context, root, stems=None, detail='PREVIEW', target_tris=
           f"({'full detail' if detail == 'FULL' else 'simplified terrain'}) "
           f"in {time.time() - t0:.1f}s")
     return len(tiles), total
+
+
+# ---------------------------------------------------------------------------
+# Shapefile attributes (BlenderGIS imports the geometry but drops the fields)
+# ---------------------------------------------------------------------------
+_REPROJ_LIBS = None
+
+
+def _bgis_can_reproject():
+    """BlenderGIS reads a shapefile's .prj only with GDAL installed; without
+    it the import tries to reproject from an unknown CRS and fails."""
+    global _REPROJ_LIBS
+    if _REPROJ_LIBS is None:
+        try:
+            __import__("osgeo")
+            _REPROJ_LIBS = True
+        except Exception:
+            _REPROJ_LIBS = False
+    return _REPROJ_LIBS
+
+
+def _import_shapefile(filepath):
+    """bpy.ops.importgis.shapefile, without the reprojection BlenderGIS can't
+    do here. Without GDAL/pyproj it can't read the .prj and fails with a
+    traceback; the shapes are then imported as being in the scene's CRS,
+    which is right when they share the DEM's CRS (the QGIS plugin's always
+    do)."""
+    if _bgis_can_reproject():
+        return bpy.ops.importgis.shapefile(filepath=filepath)
+    crs = ""
+    try:
+        crs = bpy.context.scene.get("SRID", "") or ""     # BlenderGIS keeps the scene CRS here
+    except Exception:
+        pass
+    if crs:
+        return bpy.ops.importgis.shapefile(filepath=filepath, shpCRS=crs)
+    return bpy.ops.importgis.shapefile(filepath=filepath)
+
+
+def _read_shp_meta(path):
+    """Per record of a .shp: (bbox, part point counts). Null shapes give
+    (None, [])."""
+    import struct
+    out = []
+    with open(path, "rb") as f:
+        f.seek(100)
+        while True:
+            head = f.read(8)
+            if len(head) < 8:
+                break
+            _num, clen = struct.unpack(">ii", head)
+            content = f.read(clen * 2)
+            stype = struct.unpack("<i", content[:4])[0]
+            if stype == 0 or len(content) < 44:
+                out.append((None, []))
+                continue
+            bbox = struct.unpack("<4d", content[4:36])
+            nparts, npts = struct.unpack("<2i", content[36:44])
+            parts = list(struct.unpack(f"<{nparts}i", content[44:44 + 4 * nparts]))
+            ends = parts[1:] + [npts]
+            out.append((bbox, [e - s_ for s_, e in zip(parts, ends)]))
+    return out
+
+
+def _read_dbf(path):
+    """Records of a dBase (.dbf) file as dicts of stripped strings, with
+    lower-case field names."""
+    import struct
+    enc = "utf-8"
+    cpg = os.path.splitext(path)[0] + ".cpg"
+    if os.path.exists(cpg):
+        try:
+            enc = open(cpg).read().strip() or enc
+        except OSError:
+            pass
+    with open(path, "rb") as f:
+        head = f.read(32)
+        nrec, hlen, rlen = struct.unpack("<IHH", head[4:12])
+        fields = []
+        while True:
+            d = f.read(32)
+            if not d or d[0] == 0x0D:
+                break
+            name = d[:11].split(b"\x00")[0].decode("ascii", "replace").strip().lower()
+            fields.append((name, d[16]))
+        f.seek(hlen)
+        recs = []
+        for _ in range(nrec):
+            r = f.read(rlen)
+            if len(r) < rlen:
+                break
+            pos, rec = 1, {}
+            for name, ln in fields:
+                try:
+                    rec[name] = r[pos:pos + ln].decode(enc, "replace").strip()
+                except LookupError:
+                    rec[name] = r[pos:pos + ln].decode("utf-8", "replace").strip()
+                pos += ln
+            recs.append(rec)
+    return recs
+
+
+def _attr_number(rec, names):
+    """First positive number among the named fields ("12", "12.5 m", "3;4")."""
+    import re
+    for n in names:
+        v = rec.get(n, "")
+        m = re.match(r"\s*([0-9]+(?:[.,][0-9]+)?)", v or "")
+        if m:
+            x = float(m.group(1).replace(",", "."))
+            if x > 0:
+                return x
+    return None
+
+
+def _write_shp_subset(src, dst, keep):
+    """Copy the records numbered in `keep` from shapefile `src` to `dst`
+    (.shp, .shx, .dbf, plus .prj/.cpg), byte for byte."""
+    import struct, shutil
+    keep = sorted(set(keep))
+    with open(src, "rb") as f:
+        head = bytearray(f.read(100))
+        recs = []
+        while True:
+            h = f.read(8)
+            if len(h) < 8:
+                break
+            _n, clen = struct.unpack(">ii", h)
+            recs.append(f.read(clen * 2))
+    sel = [recs[i] for i in keep if i < len(recs)]
+    # bounding box of the kept shapes
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for c in sel:
+        if len(c) >= 36 and struct.unpack("<i", c[:4])[0] != 0:
+            b = struct.unpack("<4d", c[4:36])
+            xs0.append(b[0]); ys0.append(b[1]); xs1.append(b[2]); ys1.append(b[3])
+    bbox = (min(xs0), min(ys0), max(xs1), max(ys1)) if xs0 else (0.0, 0.0, 0.0, 0.0)
+    base = os.path.splitext(dst)[0]
+    shp_len = 100 + sum(8 + len(c) for c in sel)
+    head[24:28] = struct.pack(">i", shp_len // 2)
+    head[36:68] = struct.pack("<4d", *bbox)
+    shx_head = bytearray(head)
+    shx_head[24:28] = struct.pack(">i", (100 + 8 * len(sel)) // 2)
+    with open(base + ".shp", "wb") as f, open(base + ".shx", "wb") as x:
+        f.write(head); x.write(shx_head)
+        off = 100
+        for i, c in enumerate(sel):
+            f.write(struct.pack(">ii", i + 1, len(c) // 2)); f.write(c)
+            x.write(struct.pack(">ii", off // 2, len(c) // 2))
+            off += 8 + len(c)
+    sbase = os.path.splitext(src)[0]
+    with open(sbase + ".dbf", "rb") as f:
+        dh = bytearray(f.read(32))
+        nrec, hlen, rlen = struct.unpack("<IHH", dh[4:12])
+        f.seek(0)
+        header = bytearray(f.read(hlen))
+        rows = [f.read(rlen) for _ in range(nrec)]
+    header[4:8] = struct.pack("<I", len([i for i in keep if i < len(rows)]))
+    with open(base + ".dbf", "wb") as f:
+        f.write(header)
+        for i in keep:
+            if i < len(rows):
+                f.write(rows[i])
+        f.write(b"\x1a")
+    for ext in (".prj", ".cpg"):
+        if os.path.exists(sbase + ext):
+            shutil.copy(sbase + ext, base + ext)
+
+
+ROAD_CLASSES_MAJOR = {"motorway", "trunk", "primary", "motorway_link", "trunk_link", "primary_link"}
+ROAD_CLASSES_MEDIUM = {"secondary", "tertiary", "secondary_link", "tertiary_link"}
+TRAIL_CLASSES_WIDE = {"track"}
+STREAM_CLASSES_WIDE = {"river", "canal"}
+
+
+class _Override:
+    """The settings with a few values replaced."""
+
+    def __init__(self, props, **values):
+        object.__setattr__(self, "_p", props)
+        object.__setattr__(self, "_v", values)
+
+    def __getattr__(self, name):
+        v = object.__getattribute__(self, "_v")
+        if name in v:
+            return v[name]
+        return getattr(object.__getattribute__(self, "_p"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_p"), name, value)
+
+
+def _attr_signed(rec, name):
+    """A field as a number (negative allowed), or None when empty/NULL."""
+    import re
+    m = re.match(r"\s*(-?[0-9]+(?:[.,][0-9]+)?)\s*$", (rec or {}).get(name, "") or "")
+    return float(m.group(1).replace(",", ".")) if m else None
+
+
+BUILDING_HEIGHT_FIELDS = ("height", "building_h", "bldg_heigh", "bldg_height", "hgt", "h_m")
+BUILDING_LEVEL_FIELDS = ("levels", "building_l", "building:levels", "b_levels", "floors",
+                         "stories", "storeys", "num_floors")
+FLOWING_WATER_TAGS = {"river", "stream", "canal", "ditch", "drain", "riverbank", "rapids",
+                      "tidal_channel", "brook", "wadi", "fish_pass", "oxbow"}
+
+
+# ---------------------------------------------------------------------------
+# Settings from the QGIS "Terrain Tile Prep" plugin
+# ---------------------------------------------------------------------------
+QGIS_OSM_LAYERS = (            # plugin layer name -> (enable property, path property)
+    ("roads", "add_roads", "road_shapefile"),
+    ("trails", "add_trails", "trail_shapefile"),
+    ("streams", "add_streams", "stream_shapefile"),
+    ("water", "add_water", "water_shapefile"),
+    ("buildings", "add_buildings", "building_shapefile"),
+    ("runways", "add_runways", "runway_shapefile"),
+    ("taxiways", "add_taxiways", "taxiway_shapefile"),
+)
+
+
+def _shp_feature_count(path):
+    """Number of records in a shapefile, from its .shx index (0 if unknown)."""
+    shx = os.path.splitext(path)[0] + ".shx"
+    try:
+        return max((os.path.getsize(shx) - 100) // 8, 0)
+    except OSError:
+        return 0
+
+
+def _read_qgis_readme(path):
+    """'Label ....... value' lines from README_BLENDER.txt as a dict."""
+    import re
+    out = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"^(\S.*?)\s\.{3,}\s(.*)$", line.rstrip())
+            if m:
+                out[m.group(1).strip().lower()] = m.group(2).strip()
+    return out
+
+
+def apply_qgis_project(props, path):
+    """Fill in the add-on settings from a Terrain Tile Prep project.
+
+    `path` may be the plugin's project.json or README_BLENDER.txt (the JSON
+    next to it is used when present). Paths are taken relative to the
+    project folder, so a moved or copied project still works. Returns a
+    list of (setting, value) pairs that were set.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    data, readme = None, {}
+    if path.lower().endswith(".json"):
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    else:
+        readme = _read_qgis_readme(path)
+        pj = os.path.join(folder, "project.json")
+        if os.path.exists(pj):
+            with open(pj, encoding="utf-8") as f:
+                data = json.load(f)
+    data = data or {}
+    settings = data.get("settings", {})
+    changes = []
+
+    def setp(name, value):
+        if hasattr(props, name):
+            try:
+                setattr(props, name, value)
+                changes.append((name, value))
+            except (TypeError, ValueError) as e:
+                print(f"  Could not set {name}: {e}")
+
+    def find(sub, name, readme_key=None, json_path=None):
+        """A file or folder of the project: next to the settings file first,
+        then the absolute path the plugin wrote."""
+        cand = [os.path.join(folder, sub, name) if name else os.path.join(folder, sub)]
+        if json_path:
+            cand.append(json_path)
+        if readme_key and readme.get(readme_key):
+            cand.append(readme[readme_key])
+        for c in cand:
+            if c and os.path.exists(c):
+                return c
+        return None
+
+    # DEM tiles for the batch
+    tiles = data.get("tiles") or []
+    dem_dir = find("dem_tiles", None, "batch input folder",
+                   os.path.dirname(tiles[0]["file"]) if tiles and tiles[0].get("file") else None)
+    if dem_dir:
+        setp("batch_folder", dem_dir)
+        setp("batch_recursive", False)
+    # Print size
+    width = settings.get("print_width_mm") or (data.get("print", {}).get("print_tile_mm") or [None])[0]
+    if not width and readme.get("output width (mm)"):
+        try:
+            width = float(readme["output width (mm)"])
+        except ValueError:
+            width = None
+    if width:
+        setp("output_width", float(width))
+    # One shared cut so the tile tops line up
+    setp("auto_cut_elevation", True)
+    setp("batch_shared_cut", True)
+    # Imagery
+    img_dir = find("imagery", None, "imagery folder")
+    img_on = settings.get("img_enabled", img_dir is not None)
+    has_imgs = bool(img_dir) and any(n.lower().endswith((".tif", ".tiff"))
+                                     for n in os.listdir(img_dir))
+    if img_on and has_imgs:
+        setp("imagery_enabled", True)
+        setp("imagery_folder", img_dir)
+        setp("imagery_crs", "")
+        px = settings.get("img_px")
+        if not px and readme.get("texture size (px)"):
+            try:
+                px = int(readme["texture size (px)"])
+            except ValueError:
+                px = None
+        if px:
+            setp("imagery_resolution", int(px))
+    else:
+        setp("imagery_enabled", False)
+    # OpenStreetMap layers: turn on each one the project has features for
+    osm_paths = data.get("osm_layers", {})
+    readme_keys = {"roads": "road shapefile", "trails": "trail shapefile",
+                   "water": "water shapefile", "buildings": "building shapefile",
+                   "streams": "stream shapefile"}
+    osm_rel = data.get("osm_layers_rel", {})
+    for layer, flag, prop in QGIS_OSM_LAYERS:
+        shp = find("osm", layer + ".shp", readme_keys.get(layer), osm_paths.get(layer))
+        if not shp and osm_rel.get(layer) and os.path.exists(os.path.join(folder, osm_rel[layer])):
+            shp = os.path.join(folder, osm_rel[layer])
+        if shp and _shp_feature_count(shp) > 0:
+            setp(prop, shp)
+            setp(flag, True)
+            if layer == "buildings":
+                setp("building_source", 'SHAPEFILE')
+        elif hasattr(props, flag) and getattr(props, flag):
+            setp(flag, False)
+    if any(n == "add_roads" and v for n, v in changes):
+        setp("add_road_labels", True)
+    # Boundary (only filled in; clipping stays as it was)
+    bnd = find("grid", "boundary.shp")
+    if bnd:
+        setp("boundary_shapefile", bnd)
+    # Outputs go in the project's print/ folder, not among the DEM tiles
+    out_dir = os.path.join(folder, data.get("output_dir") or "print")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        setp("output_path", out_dir + os.sep)
+    except OSError as e:
+        print(f"  Could not create {out_dir}: {e}")
+    return changes
 
 
 _TRACKED_ID_TYPES = ("meshes", "curves", "materials", "images", "textures")
@@ -1367,8 +1903,11 @@ LENGTH_SPECS = {
     "extrude_depth": ("Base Thickness", 7000.0, 'M',
                       "How far the terrain is extruded down before the flat cut; only needs to "
                       "exceed the relief"),
-    "building_height": ("Building Height", 12.0, 'M', "Height of shapefile buildings above the ground"),
+    "building_height": ("Building Height", 12.0, 'M',
+                        "Height of buildings whose shapefile gives no height or levels"),
     "building_depth": ("Building Depth", 1.5, 'MM', "How far buildings extend below the terrain surface"),
+    "building_level_height": ("Height per Level", 3.0, 'M',
+                              "Storey height for buildings that have a levels count but no height"),
     "road_width": ("Road Width", 1.2, 'MM', "Width of roads"),
     "road_height": ("Road Height", 0.6, 'MM', "How far roads stand above the terrain"),
     "road_depth": ("Road Depth", 1.5, 'MM', "How far roads extend below the terrain surface"),
@@ -1378,6 +1917,9 @@ LENGTH_SPECS = {
     "trail_width": ("Trail Width", 0.8, 'MM', "Width of trails"),
     "trail_height": ("Trail Height", 0.4, 'MM', "How far trails stand above the terrain"),
     "trail_depth": ("Trail Depth", 1.5, 'MM', "How far trails extend below the terrain surface"),
+    "stream_width": ("Stream Width", 0.6, 'MM', "Width of streams and rivers drawn as lines"),
+    "stream_height": ("Stream Height", 0.4, 'MM', "How far streams stand above the terrain"),
+    "stream_depth": ("Stream Depth", 1.5, 'MM', "How far streams extend below the terrain surface"),
     "runway_width": ("Runway Width", 45.0, 'M', "Width of runways"),
     "runway_height": ("Runway Height", 0.4, 'MM', "How far runways stand above the terrain"),
     "runway_depth": ("Runway Depth", 1.5, 'MM', "How far runways extend below the terrain surface"),
@@ -1467,12 +2009,16 @@ class _LengthsInMeters:
     LENGTH_SPECS in meters, whatever unit it is set in. Everything else (and
     every assignment) passes straight through to the real settings."""
 
-    def __init__(self, props, m_per_mm):
+    def __init__(self, props, m_per_mm, overrides=None):
         object.__setattr__(self, "_p", props)
         object.__setattr__(self, "_mpm", m_per_mm)
+        object.__setattr__(self, "_ov", dict(overrides or {}))
 
     def __getattr__(self, name):
         p = object.__getattribute__(self, "_p")
+        ov = object.__getattribute__(self, "_ov")
+        if name in ov:
+            return ov[name]
         if name in LENGTH_SPECS:
             v = getattr(p, name + "_len")
             u = getattr(p, name + "_unit")
@@ -1546,8 +2092,9 @@ class DEMPrintProperties(PropertyGroup):
     base_below_lowest: FloatProperty(
         name="Base Below Lowest Point (mm)",
         description="With Auto Calculate Cut: how far below the lowest terrain point the "
-                    "flat bottom sits, at final print size",
-        default=3.0,
+                    "flat bottom sits, at final print size. 12 mm leaves room for the full "
+                    "10 mm mounting holes under the lowest terrain",
+        default=12.0,
         min=0.5,
         max=50.0
     )
@@ -1787,11 +2334,14 @@ class DEMPrintProperties(PropertyGroup):
         name="Textured Format",
         description="File type for the textured terrain",
         items=[
-            ('OBJ', "OBJ", "OBJ + MTL + PNG (widest support)"),
+            ('VCOL', "OBJ, Colors in File", "One OBJ with the photo's colours stored on its "
+                     "vertices (no MTL or texture needed; for slicers that ignore materials). "
+                     "Detail follows the mesh density"),
+            ('OBJ', "OBJ + Texture", "OBJ + MTL + PNG texture"),
             ('GLB', "GLB", "Single binary glTF file with the texture inside"),
-            ('BOTH', "Both", "Write OBJ and GLB"),
+            ('BOTH', "OBJ + Texture and GLB", "Write the textured OBJ and a GLB"),
         ],
-        default='OBJ'
+        default='VCOL'
     )
     
     # Tapered "trunk" base (v9.2)
@@ -1830,6 +2380,17 @@ class DEMPrintProperties(PropertyGroup):
         default=10.0,
         min=0.0,
         max=30.0
+    )
+    
+    trunk_edge_gap: FloatProperty(
+        name="Trunk Edge Gap (mm)",
+        description="Closest the leaning trunk wall may come to the tile edge. On tall "
+                    "tiles the wall goes vertical here, so the sloped underside still has "
+                    "room below the edge wall and neighbouring tiles only touch along the "
+                    "edge wall",
+        default=3.0,
+        min=0.5,
+        max=15.0
     )
     
     trunk_hollow: EnumProperty(
@@ -2035,6 +2596,111 @@ class DEMPrintProperties(PropertyGroup):
         default=100.0,
         min=10.0,
         max=500.0
+    )
+    
+    # Streams (line features, e.g. OSM waterway=stream/river centrelines)
+    add_streams: BoolProperty(
+        name="Add Streams",
+        description="Import streams and rivers drawn as lines (centrelines) and project "
+                    "them onto the terrain, like trails. Use Water Bodies for lakes and "
+                    "for rivers mapped as areas",
+        default=False
+    )
+    
+    stream_shapefile: StringProperty(
+        name="Stream Shapefile",
+        description="Path to a line shapefile of streams/rivers",
+        default="",
+        subtype='FILE_PATH'
+    )
+    
+    width_by_class: BoolProperty(
+        name="Widths by Road Class",
+        description="When the road/trail shapefile has a 'highway' field (OSM), draw "
+                    "motorways/trunk/primary wider and residential/service narrower than Road "
+                    "Width, and tracks wider than footpaths",
+        default=True
+    )
+    
+    road_major_scale: FloatProperty(
+        name="Major Roads",
+        description="Width of motorway, trunk and primary roads, as a multiple of Road Width",
+        default=1.5, min=0.25, max=4.0
+    )
+    
+    road_minor_scale: FloatProperty(
+        name="Minor Roads",
+        description="Width of residential, service and other small roads, as a multiple of "
+                    "Road Width (secondary and tertiary roads use Road Width)",
+        default=0.75, min=0.25, max=4.0
+    )
+    
+    trail_track_scale: FloatProperty(
+        name="Tracks",
+        description="Width of tracks (unpaved vehicle roads), as a multiple of Trail Width",
+        default=1.25, min=0.25, max=4.0
+    )
+    
+    stream_river_scale: FloatProperty(
+        name="Rivers",
+        description="Width of rivers and canals drawn as lines, as a multiple of Stream "
+                    "Width (when the shapefile has a 'waterway' field)",
+        default=2.0, min=0.25, max=6.0
+    )
+    
+    level_bridges: BoolProperty(
+        name="Level Bridge Decks",
+        description="Roads and trails marked as bridges (OSM 'bridge', or 'layer' above 0) run "
+                    "straight from one end to the other instead of dipping into the valley "
+                    "they cross. Never lower than the ground under them",
+        default=True
+    )
+    
+    use_tile_layers: BoolProperty(
+        name="Use Per-Tile Layer Files",
+        description="If a shapefile's folder has a subfolder named after the DEM tile with the "
+                    "same file in it (the QGIS plugin writes osm/<tile>/roads.shp etc.), use "
+                    "that smaller file for the tile. Much faster on big grids",
+        default=True
+    )
+    
+    water_level_mode: EnumProperty(
+        name="Water Surface",
+        description="How the top of each water polygon is shaped",
+        items=[
+            ('AUTO', "Lakes Level, Rivers Follow Terrain",
+             "Lakes, ponds and reservoirs get a flat surface at the water level; polygons "
+             "tagged river/stream/canal (or long and thin when untagged) follow the terrain"),
+            ('LEVEL', "All Level", "Every water polygon gets a flat surface"),
+            ('FOLLOW', "All Follow Terrain", "Every water polygon follows the terrain"),
+        ],
+        default='AUTO'
+    )
+    
+    building_use_fields: BoolProperty(
+        name="Heights From Shapefile",
+        description="Use each building's height field, or its levels count x Height per "
+                    "Level, when the shapefile has them (OSM 'height' and 'building:levels'). "
+                    "Buildings without either get Building Height",
+        default=True
+    )
+    
+    building_height_scale: FloatProperty(
+        name="Height Scale",
+        description="Multiply every building height (1 = true height). Real houses are "
+                    "well under a millimetre tall at 1:12,000",
+        default=1.0,
+        min=0.1,
+        max=20.0
+    )
+    
+    close_tile_seams: BoolProperty(
+        name="Close Seams Between Tiles",
+        description="BlenderGIS places terrain points at pixel centres, so each tile stops "
+                    "half a pixel short of its true edge and neighbouring tiles end up one "
+                    "pixel apart. Stretch the terrain out to the tile's true edges (a "
+                    "fraction of a percent) so tiles meet exactly",
+        default=True
     )
     
     # Trail shapefile support
@@ -2243,9 +2909,9 @@ class DEMPrintProperties(PropertyGroup):
     
     bundle_3mf: BoolProperty(
         name="Bundle 3MF",
-        description="After each tile is exported, pack its STLs into one .3mf (each STL a "
-                    "separate object). With a textured terrain, the terrain is left out and "
-                    "the file is named <tile>_parts.3mf, to load next to the textured OBJ",
+        description="After each tile is exported, pack all its parts into one <tile>.3mf: "
+                    "one object with a part per STL, plus the textured terrain with its "
+                    "colours, centred on the bed",
         default=True
     )
     
@@ -2378,7 +3044,7 @@ class DEMPRINT_OT_Process(Operator):
             return {'CANCELLED'}
         
         print("\n" + "="*70)
-        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v9.8")
+        print("DEM TO STL PROCESSING - HIGH PERFORMANCE MODE v" + ".".join(str(v) for v in bl_info["version"]))
         print("="*70)
         print(f"Subdivision level: {props.subdivision_levels}")
         print(f"Input: {os.path.basename(props.dem_file)}")
@@ -2392,6 +3058,8 @@ class DEMPRINT_OT_Process(Operator):
             print(f"Roads: {os.path.basename(props.road_shapefile)}")
         if props.add_trails and props.trail_shapefile:
             print(f"Trails: {os.path.basename(props.trail_shapefile)}")
+        if props.add_streams and props.stream_shapefile:
+            print(f"Streams: {os.path.basename(props.stream_shapefile)}")
         if props.add_runways and props.runway_shapefile:
             print(f"Runways: {os.path.basename(props.runway_shapefile)}")
         if props.add_taxiways and props.taxiway_shapefile:
@@ -2443,7 +3111,7 @@ class DEMPRINT_OT_Process(Operator):
             # From here on, every length setting reads in meters, whatever unit
             # it is set in (mm on the print use this tile's actual scale).
             _m_per_mm = (dem_width / self._unit_scale) / props.output_width
-            props = _LengthsInMeters(props, _m_per_mm)
+            props = _LengthsInMeters(props, _m_per_mm, self._tile_layer_overrides(props))
             print(f"  Print scale: 1 mm = {_m_per_mm:.2f} m ({_m_per_mm / 0.3048:.2f} ft)")
             
             # Step 2: Set subdivision
@@ -2476,6 +3144,8 @@ class DEMPRINT_OT_Process(Operator):
             _mw = _np.array(dem_obj.matrix_world)
             self._terrain_min_z = float((_co.reshape(-1, 3) @ _mw[2, :3] + _mw[2, 3]).min())
             print(f"  Lowest terrain point: {self._terrain_min_z:.2f}")
+            if props.close_tile_seams:
+                self._stretch_to_tile_edges(dem_obj, props)
             
             # Step 4: Extrude base
             self._step(f"Step 4/11: Creating base ({props.extrude_depth}m)...")
@@ -2531,7 +3201,7 @@ class DEMPRINT_OT_Process(Operator):
             if props.add_roads and props.road_shapefile and os.path.exists(props.road_shapefile):
                 self._step("Step 7/12: Adding roads...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
-                road_obj = self.add_roads(context, dem_obj, props)
+                road_obj = self._lines_by_class(context, dem_obj, props, "roads")
             else:
                 self._step("Step 7/12: Skipping roads...")
             
@@ -2540,7 +3210,7 @@ class DEMPRINT_OT_Process(Operator):
             if props.add_trails and props.trail_shapefile and os.path.exists(props.trail_shapefile):
                 self._step("Step 8/12: Adding trails...")
                 dem_obj = bpy.data.objects.get(dem_obj_name)
-                trail_obj = self.add_trails(context, dem_obj, props)
+                trail_obj = self._lines_by_class(context, dem_obj, props, "trails")
             else:
                 self._step("Step 8/12: Skipping trails...")
             
@@ -2573,6 +3243,13 @@ class DEMPRINT_OT_Process(Operator):
                     feature_name="taxiways",
                     object_name="Taxiways",
                 )
+            
+            # Step 8a2b: Add streams (line features, reuses the trail mechanism)
+            stream_obj = None
+            if props.add_streams and props.stream_shapefile and os.path.exists(props.stream_shapefile):
+                self._step("Adding streams...")
+                dem_obj = bpy.data.objects.get(dem_obj_name)
+                stream_obj = self._lines_by_class(context, dem_obj, props, "streams")
             
             # Step 8a3: Add border fence (handles both polygon and line shapefiles;
             # polygons get their interior faces stripped to leave only the perimeter edges)
@@ -2726,7 +3403,7 @@ class DEMPRINT_OT_Process(Operator):
                 _ok, label_obj = self.shape_trunk_base(
                     context, dem_obj,
                     [building_obj, road_obj, trail_obj, runway_obj,
-                     taxiway_obj, fence_obj, labels_obj, water_obj],
+                     taxiway_obj, fence_obj, labels_obj, water_obj, stream_obj],
                     props, label_text=label_text,
                     compass=props.compass_letters, north_arrow=props.add_north_arrow)
                 dem_obj = bpy.data.objects.get(dem_obj_name)
@@ -2791,6 +3468,13 @@ class DEMPRINT_OT_Process(Operator):
                 bpy.ops.object.transform_apply(scale=True)
                 print(f"  Taxiways scaled to match terrain")
             
+            # Scale streams
+            if stream_obj:
+                stream_obj.scale = scale
+                bpy.context.view_layer.objects.active = stream_obj
+                bpy.ops.object.transform_apply(scale=True)
+                print(f"  Streams scaled to match terrain")
+            
             # Scale border fence
             if fence_obj:
                 fence_obj.scale = scale
@@ -2847,6 +3531,8 @@ class DEMPRINT_OT_Process(Operator):
                 self.assign_material(labels_obj, mat_labels)
             if water_obj:
                 self.assign_material(water_obj, mat_water)
+            if stream_obj:
+                self.assign_material(stream_obj, mat_water)
             if runway_obj:
                 self.assign_material(runway_obj, mat_runways)
             if taxiway_obj:
@@ -2886,6 +3572,10 @@ class DEMPRINT_OT_Process(Operator):
                 if water_obj:
                     water_files = self.separate_and_export_stl(context, water_obj, props, "_water")
                     print(f"  Water bodies exported: {len(water_files)} file(s)")
+                
+                if stream_obj:
+                    stream_files = self.separate_and_export_stl(context, stream_obj, props, "_streams")
+                    print(f"  Streams exported: {len(stream_files)} file(s)")
                 
                 if runway_obj:
                     runway_files = self.separate_and_export_stl(context, runway_obj, props, "_runways")
@@ -2929,6 +3619,10 @@ class DEMPRINT_OT_Process(Operator):
                 if water_obj:
                     water_output = self.export_stl(water_obj, props, "_water")
                     print(f"  Water bodies exported: {os.path.basename(water_output)}")
+                
+                if stream_obj:
+                    stream_output = self.export_stl(stream_obj, props, "_streams")
+                    print(f"  Streams exported: {os.path.basename(stream_output)}")
                 
                 # Export runways separately if they exist
                 if runway_obj:
@@ -3043,6 +3737,234 @@ class DEMPRINT_OT_Process(Operator):
         # Set object color for viewport solid mode with Object color option
         obj.color = material.diffuse_color
     
+    def _level_bridge_decks(self, obj):
+        """Make each bridge (a connected chain of edges) run straight from one
+        end to the other instead of following the ground into the valley it
+        crosses. Never lower than the ground under it."""
+        import numpy as np
+        me = obj.data
+        n = len(me.vertices)
+        if n < 2 or not len(me.edges):
+            return
+        M = np.array(obj.matrix_world)
+        co = np.empty(n * 3); me.vertices.foreach_get("co", co); co = co.reshape(n, 3)
+        w = co @ M[:3, :3].T + M[:3, 3]
+        ed = np.empty(len(me.edges) * 2, dtype=np.int64); me.edges.foreach_get("vertices", ed)
+        ed = ed.reshape(-1, 2)
+        adj = [[] for _ in range(n)]
+        for a_, b_ in ed:
+            adj[a_].append(b_); adj[b_].append(a_)
+        seen = np.zeros(n, dtype=bool)
+        lifted = 0
+        for start in range(n):
+            if seen[start]:
+                continue
+            comp, stack = [], [start]
+            seen[start] = True
+            while stack:
+                v = stack.pop(); comp.append(v)
+                for u in adj[v]:
+                    if not seen[u]:
+                        seen[u] = True; stack.append(u)
+            ends = [v for v in comp if len(adj[v]) == 1]
+            if len(ends) < 2:
+                continue
+            E = w[ends, :2]
+            d = ((E[:, None, :] - E[None, :, :]) ** 2).sum(-1)
+            i, j = np.unravel_index(np.argmax(d), d.shape)
+            pa, pb = w[ends[i]], w[ends[j]]
+            seg = pb[:2] - pa[:2]
+            L2 = float(seg @ seg)
+            if L2 <= 0:
+                continue
+            idx = np.array(comp)
+            t = np.clip(((w[idx, :2] - pa[:2]) @ seg) / L2, 0.0, 1.0)
+            deck = pa[2] + t * (pb[2] - pa[2])
+            newz = np.maximum(deck, w[idx, 2])
+            lifted += int((newz > w[idx, 2] + 1e-9).sum())
+            w[idx, 2] = newz
+        Minv = np.linalg.inv(M)
+        co = w @ Minv[:3, :3].T + Minv[:3, 3]
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+        print(f"  Bridge decks levelled ({lifted:,} points lifted off the ground)")
+
+    def _lines_by_class(self, context, dem_obj, props, kind):
+        """Roads, trails or streams with widths from their OSM class, and
+        bridges with level decks.
+
+        Roads: motorway/trunk/primary at Major Road Scale x Road Width,
+        secondary/tertiary at Road Width, the rest at Minor Road Scale.
+        Trails: tracks at Track Scale x Trail Width, paths at Trail Width.
+        Streams: rivers and canals at River Scale x Stream Width.
+        Bridges (a 'bridge' value, or 'layer' above 0) on roads and trails
+        are built separately with level decks. The layer is split into one
+        shapefile per group (records copied as they are) and each is built
+        with its own width, then joined."""
+        import tempfile, shutil
+        shp = {"roads": props.road_shapefile, "trails": props.trail_shapefile,
+               "streams": props.stream_shapefile}[kind]
+
+        def build(path, width, bridges=False):
+            pr = _Override(props, _flatten_bridges=bridges) if bridges else props
+            if kind == "roads":
+                return self.add_roads(context, dem_obj,
+                                      _Override(pr, road_shapefile=path, road_width=width))
+            if kind == "trails":
+                return self.add_trails(context, dem_obj, pr, shapefile=path, width=width)
+            return self.add_trails(context, dem_obj, pr, shapefile=path, width=width,
+                                   height=props.stream_height, depth=props.stream_depth,
+                                   feature_name="streams", object_name="Streams")
+
+        base = {"roads": props.road_width, "trails": props.trail_width,
+                "streams": props.stream_width}[kind]
+        try:
+            recs = _read_dbf(os.path.splitext(shp)[0] + ".dbf")
+        except Exception:
+            recs = None
+        by_class = getattr(props, "width_by_class", True)
+        level = getattr(props, "level_bridges", True) and kind != "streams"
+        key_field = "waterway" if kind == "streams" else "highway"
+        if not recs or (not by_class and not level) or \
+                (key_field not in recs[0] and "bridge" not in recs[0] and "layer" not in recs[0]):
+            return build(shp, base)
+
+        def scale_of(r):
+            h = (r.get(key_field) or "").lower()
+            if not by_class:
+                return "all", 1.0
+            if kind == "roads":
+                if h in ROAD_CLASSES_MAJOR:
+                    return "major", props.road_major_scale
+                if h in ROAD_CLASSES_MEDIUM:
+                    return "medium", 1.0
+                return "minor", props.road_minor_scale
+            if kind == "trails":
+                return ("tracks", props.trail_track_scale) if h in TRAIL_CLASSES_WIDE else ("paths", 1.0)
+            return ("rivers", props.stream_river_scale) if h in STREAM_CLASSES_WIDE else ("streams", 1.0)
+
+        def is_bridge(r):
+            if not level:
+                return False
+            b = (r.get("bridge") or "").strip().lower()
+            if b and b not in ("no", "0", "false", "f", "n"):
+                return True
+            lay = _attr_signed(r, "layer")
+            return lay is not None and lay > 0
+
+        groups = {}
+        for i, r in enumerate(recs):
+            g, sc = scale_of(r)
+            br = is_bridge(r)
+            groups.setdefault((g, br), [sc, []])[1].append(i)
+        if len(groups) == 1:
+            (g, br), (sc, _idx) = next(iter(groups.items()))
+            if not br and abs(sc - 1.0) < 1e-9:
+                return build(shp, base)
+        tmp = tempfile.mkdtemp(prefix="demprint_")
+        parts = []
+        try:
+            for (g, br), (scale, idx) in sorted(groups.items()):
+                tag = g + ("_bridges" if br else "")
+                sub = os.path.join(tmp, f"{kind}_{tag}.shp")
+                _write_shp_subset(shp, sub, idx)
+                w = base * scale
+                print(f"  {kind.capitalize()} ({tag.replace('_', ', ')}): {len(idx)} feature(s) "
+                      f"at {w:.2f} m wide")
+                o = build(sub, w, bridges=br)
+                if o is not None:
+                    o.name = f"{kind}_{tag}"
+                    parts.append(o)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        if not parts:
+            return None
+        bpy.ops.object.select_all(action='DESELECT')
+        for o in parts:
+            o.select_set(True)
+        context.view_layer.objects.active = parts[0]
+        if len(parts) > 1:
+            bpy.ops.object.join()
+        obj = context.view_layer.objects.active
+        obj.name = {"roads": "Roads", "trails": "Trails", "streams": "Streams"}[kind]
+        return obj
+
+    TILE_LAYER_PROPS = ("road_shapefile", "trail_shapefile", "stream_shapefile", "water_shapefile",
+                        "building_shapefile", "runway_shapefile", "taxiway_shapefile")
+
+    def _tile_layer_overrides(self, props):
+        """Use this tile's own copy of each shapefile when there is one:
+        <layer folder>/<tile name>/<layer file> (the QGIS plugin writes these
+        with just the features that touch the tile). An existing tile folder
+        without the layer means the tile has none of it."""
+        if not getattr(props, "use_tile_layers", True):
+            return {}
+        stem = os.path.splitext(os.path.basename(props.dem_file))[0]
+        out, used, none = {}, [], []
+        for name in self.TILE_LAYER_PROPS:
+            path = getattr(props, name, "")
+            if not path:
+                continue
+            path = bpy.path.abspath(path)
+            tdir = os.path.join(os.path.dirname(path), stem)
+            if not os.path.isdir(tdir):
+                continue
+            tile_path = os.path.join(tdir, os.path.basename(path))
+            if os.path.exists(tile_path) and _shp_feature_count(tile_path) > 0:
+                out[name] = tile_path
+                used.append(os.path.splitext(os.path.basename(path))[0])
+            else:
+                out[name] = ""
+                none.append(os.path.splitext(os.path.basename(path))[0])
+        if used:
+            print(f"  Per-tile layers: {', '.join(used)}")
+        if none:
+            print(f"  Nothing on this tile in: {', '.join(none)}")
+        return out
+
+    def _stretch_to_tile_edges(self, dem_obj, props):
+        """Stretch the terrain surface out to the DEM tile's true edges.
+
+        BlenderGIS samples the DEM at pixel centres, so the mesh spans one
+        pixel less than the tile (half a pixel short on every side) and
+        neighbouring tiles end up one pixel apart. Scale x and y about the
+        tile centre so the mesh covers the full tile; heights don't change.
+        """
+        import numpy as np
+        try:
+            hdr = read_geotiff_header(bpy.path.abspath(props.dem_file))
+        except Exception:
+            print("  Seams: not a GeoTIFF with georeferencing; tile left as imported")
+            return
+        if not hdr.get("sx"):
+            print("  Seams: DEM has no pixel size; tile left as imported")
+            return
+        me = dem_obj.data
+        n = len(me.vertices)
+        co = np.empty(n * 3); me.vertices.foreach_get("co", co); co = co.reshape(n, 3)
+        M = np.array(dem_obj.matrix_world)
+        w = co @ M[:3, :3].T + M[:3, 3]
+        lo, hi = w.min(axis=0), w.max(axis=0)
+        fac = []
+        for axis, npx, px in ((0, hdr["width"], hdr["sx"]), (1, hdr["height"], hdr["sy"])):
+            span = hi[axis] - lo[axis]
+            if abs(span - (npx - 1) * px) < 0.25 * px:
+                fac.append(npx * px / span)
+            else:
+                fac.append(1.0)          # already full width (or an unexpected import)
+        if fac == [1.0, 1.0]:
+            print("  Seams: terrain already reaches the tile edges")
+            return
+        c = (lo + hi) / 2.0
+        w[:, 0] = c[0] + (w[:, 0] - c[0]) * fac[0]
+        w[:, 1] = c[1] + (w[:, 1] - c[1]) * fac[1]
+        Minv = np.linalg.inv(M)
+        co = w @ Minv[:3, :3].T + Minv[:3, 3]
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+        print(f"  Seams: stretched terrain {100 * (fac[0] - 1):.3f}% x {100 * (fac[1] - 1):.3f}% "
+              f"to the tile's true edges ({hdr['width']} x {hdr['height']} px)")
+
     def _cleanup_bgis(self, props):
         """Delete this DEM's <name>_bgis.* copies once the mesh no longer needs
         them. BlenderGIS rewrites them on every import, so leftovers from
@@ -3365,7 +4287,7 @@ class DEMPRINT_OT_Process(Operator):
         # Method 1: Default import
         try:
             print("    Attempting default shapefile import...")
-            result = bpy.ops.importgis.shapefile(filepath=props.boundary_shapefile)
+            result = _import_shapefile(props.boundary_shapefile)
             if result == {'FINISHED'}:
                 imported = True
                 print("    ✓ Default import succeeded")
@@ -3948,17 +4870,8 @@ class DEMPRINT_OT_Process(Operator):
         return True
     
     def add_buildings(self, context, dem_obj, props):
-        """Import buildings from shapefile and project onto terrain
-        
-        Workflow matching roads/trails:
-        1. Import shapefile (handle CRS issues)
-        2. Pre-prune vertices far outside terrain (keep connected)
-        3. Subdivide to densify
-        4. Lift and shrinkwrap
-        5. Prune vertices that didn't shrinkwrap
-        6. Bisect cut at terrain boundaries
-        7. Move below terrain and extrude upward
-        """
+        """Import building footprints from a shapefile and build them as
+        flat-roofed prisms on the terrain; see _build_buildings()."""
         print(f"  Importing buildings from: {os.path.basename(props.building_shapefile)}")
         
         before = set(context.scene.objects)
@@ -3966,7 +4879,7 @@ class DEMPRINT_OT_Process(Operator):
         
         # Method 1: Try importing with default settings
         try:
-            result = bpy.ops.importgis.shapefile(filepath=props.building_shapefile)
+            result = _import_shapefile(props.building_shapefile)
             if result == {'FINISHED'}:
                 imported = True
         except Exception as e:
@@ -4023,254 +4936,11 @@ class DEMPRINT_OT_Process(Operator):
             print("  No objects imported from shapefile")
             return None
         
-        building_obj = new_objs[0]
-        building_obj.name = "Buildings"
-        initial_verts = len(building_obj.data.vertices)
-        print(f"  Imported {initial_verts:,} vertices")
-        
-        if initial_verts == 0:
-            print("  WARNING: Shapefile imported but has no vertices")
-            bpy.data.objects.remove(building_obj, do_unlink=True)
-            return None
-        
-        # Get terrain bounds and max Z
-        terrain_bbox = [dem_obj.matrix_world @ Vector(corner) for corner in dem_obj.bound_box]
-        terrain_min_x = min(v.x for v in terrain_bbox)
-        terrain_max_x = max(v.x for v in terrain_bbox)
-        terrain_min_y = min(v.y for v in terrain_bbox)
-        terrain_max_y = max(v.y for v in terrain_bbox)
-        terrain_max_z = max((dem_obj.matrix_world @ v.co).z for v in dem_obj.data.vertices)
-        terrain_min_z = min((dem_obj.matrix_world @ v.co).z for v in dem_obj.data.vertices)
-        
-        print(f"  Terrain bounds: X[{terrain_min_x:.0f}, {terrain_max_x:.0f}] Y[{terrain_min_y:.0f}, {terrain_max_y:.0f}]")
-        print(f"  Terrain Z range: [{terrain_min_z:.0f}, {terrain_max_z:.0f}]")
-        
-        # Check building bounds
-        bldg_bbox = [building_obj.matrix_world @ Vector(corner) for corner in building_obj.bound_box]
-        bldg_min_x = min(v.x for v in bldg_bbox)
-        bldg_max_x = max(v.x for v in bldg_bbox)
-        bldg_min_y = min(v.y for v in bldg_bbox)
-        bldg_max_y = max(v.y for v in bldg_bbox)
-        print(f"  Building bounds: X[{bldg_min_x:.0f}, {bldg_max_x:.0f}] Y[{bldg_min_y:.0f}, {bldg_max_y:.0f}]")
-        
-        # Pre-prune: Remove vertices far outside terrain, but keep connected geometry
-        margin = 500  # Keep buildings near edges
-        
-        bpy.context.view_layer.objects.active = building_obj
-        bpy.ops.object.select_all(action='DESELECT')
-        building_obj.select_set(True)
-        
-        mesh = building_obj.data
-        
-        # Identify vertices inside extended bounds
-        inside_bounds = set()
-        for i, vert in enumerate(mesh.vertices):
-            world_co = building_obj.matrix_world @ vert.co
-            if (terrain_min_x - margin <= world_co.x <= terrain_max_x + margin and
-                terrain_min_y - margin <= world_co.y <= terrain_max_y + margin):
-                inside_bounds.add(i)
-        
-        # Find vertices connected to inside vertices
-        _wco = [building_obj.matrix_world @ v.co for v in mesh.vertices]
-        connected_to_inside = set(inside_bounds)
-        for edge in mesh.edges:
-            v0, v1 = edge.vertices
-            a, b = _wco[v0], _wco[v1]
-            # Keep an edge if either end is inside, or if its bounding box
-            # overlaps the tile: a long segment can cross the tile with both
-            # ends outside (common for sparse OSM roads in the mountains).
-            if (v0 in inside_bounds or v1 in inside_bounds or
-                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
-                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
-                connected_to_inside.add(v0)
-                connected_to_inside.add(v1)
-        
-        # Also check faces (buildings are polygons)
-        for face in mesh.polygons:
-            face_verts = list(face.vertices)
-            if any(v in inside_bounds for v in face_verts):
-                connected_to_inside.update(face_verts)
-        
-        # Select disconnected vertices
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='DESELECT')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        outside_verts = 0
-        for i, vert in enumerate(mesh.vertices):
-            if i not in connected_to_inside:
-                vert.select = True
-                outside_verts += 1
-        
-        if outside_verts > 0:
-            print(f"  Pre-pruning {outside_verts:,} disconnected vertices outside terrain")
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.delete(type='VERT')
-            bpy.ops.object.mode_set(mode='OBJECT')
-            print(f"  After pre-prune: {len(building_obj.data.vertices):,} vertices")
-        
-        if len(building_obj.data.vertices) == 0:
-            print("  WARNING: No building vertices within terrain bounds")
-            bpy.data.objects.remove(building_obj, do_unlink=True)
-            return None
-        
-        # Subdivide to densify (helps with shrinkwrap on large buildings)
-        print(f"  Subdividing to densify...")
-        bpy.context.view_layer.objects.active = building_obj
-        bpy.ops.object.select_all(action='DESELECT')
-        building_obj.select_set(True)
-        
-        subsurf = building_obj.modifiers.new(name="Subdivide", type='SUBSURF')
-        subsurf.subdivision_type = 'SIMPLE'
-        subsurf.levels = 3  # Less than roads since buildings are already denser
-        subsurf.render_levels = 3
-        bpy.ops.object.modifier_apply(modifier=subsurf.name)
-        
-        print(f"  After subdivision: {len(building_obj.data.vertices):,} vertices")
-        
-        # Lift above terrain
-        lift_height = terrain_max_z + self.to_dem(1000)
-        building_obj.location.z = lift_height
-        bpy.ops.object.transform_apply(location=True)
-        print(f"  Lifted buildings to Z={lift_height:.0f} {self._unit_label}")
-        
-        # Apply shrinkwrap modifier
-        shrinkwrap = building_obj.modifiers.new(name="Shrinkwrap", type='SHRINKWRAP')
-        shrinkwrap.target = dem_obj
-        shrinkwrap.wrap_method = 'PROJECT'
-        shrinkwrap.use_project_z = True
-        shrinkwrap.use_negative_direction = True
-        shrinkwrap.use_positive_direction = False
-        
-        bpy.ops.object.modifier_apply(modifier=shrinkwrap.name)
-        print(f"  Shrinkwrap applied")
-        
-        # Prune vertices that didn't shrinkwrap (still high)
-        threshold_z = terrain_max_z + self.to_dem(100)
-        
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='DESELECT')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        mesh = building_obj.data
-        high_verts = 0
-        for vert in mesh.vertices:
-            world_co = building_obj.matrix_world @ vert.co
-            if world_co.z > threshold_z:
-                vert.select = True
-                high_verts += 1
-        
-        if high_verts > 0:
-            print(f"  Found {high_verts:,} vertices that didn't shrinkwrap")
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.delete(type='VERT')
-            bpy.ops.object.mode_set(mode='OBJECT')
-        
-        remaining_verts = len(building_obj.data.vertices)
-        print(f"  After shrinkwrap pruning: {remaining_verts:,} vertices")
-        
-        if remaining_verts == 0:
-            print("  WARNING: No building vertices remaining")
-            bpy.data.objects.remove(building_obj, do_unlink=True)
-            return None
-        
-        # Bisect on all 4 sides to cleanly cut at terrain boundary.
-        # use_fill=True seals the cut with a new face so a building straddling
-        # the tile edge ends in a flat cap, not an open hole.
-        print(f"  Cutting buildings at terrain boundaries...")
-        bpy.context.view_layer.objects.active = building_obj
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        # Cut at min X (West edge)
-        bpy.ops.mesh.bisect(
-            plane_co=(terrain_min_x, 0, 0),
-            plane_no=(1, 0, 0),
-            use_fill=True,
-            clear_inner=True,
-            clear_outer=False
-        )
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        # Cut at max X (East edge)
-        bpy.ops.mesh.bisect(
-            plane_co=(terrain_max_x, 0, 0),
-            plane_no=(-1, 0, 0),
-            use_fill=True,
-            clear_inner=True,
-            clear_outer=False
-        )
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        # Cut at min Y (South edge)
-        bpy.ops.mesh.bisect(
-            plane_co=(0, terrain_min_y, 0),
-            plane_no=(0, 1, 0),
-            use_fill=True,
-            clear_inner=True,
-            clear_outer=False
-        )
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        # Cut at max Y (North edge)
-        bpy.ops.mesh.bisect(
-            plane_co=(0, terrain_max_y, 0),
-            plane_no=(0, -1, 0),
-            use_fill=True,
-            clear_inner=True,
-            clear_outer=False
-        )
-        
-        bpy.ops.object.mode_set(mode='OBJECT')
-        print(f"  After boundary cuts: {len(building_obj.data.vertices):,} vertices")
-        
-        # Remove loose geometry
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        bpy.ops.mesh.delete_loose()
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        final_verts = len(building_obj.data.vertices)
-        if final_verts == 0:
-            print("  WARNING: No building geometry remaining")
-            bpy.data.objects.remove(building_obj, do_unlink=True)
-            return None
-        
-        print(f"  Final building vertices: {final_verts:,}")
-        
-        # Move buildings below terrain surface
-        building_obj.location.z = -self.to_dem(props.building_depth)
-        bpy.ops.object.transform_apply(location=True)
-        print(f"  Moved buildings {props.building_depth}m below surface ({self.to_dem(props.building_depth):.2f} {self._unit_label})")
-        
-        # Extrude buildings upward
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        extrude_height = self.to_dem(props.building_depth + props.building_height)
-        bpy.ops.mesh.extrude_region_move(
-            TRANSFORM_OT_translate={"value": (0, 0, extrude_height)}
-        )
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        print(f"  Extruded buildings {props.building_depth + props.building_height}m "
-              f"({props.building_height}m above terrain)")
-        print(f"✓ Buildings added: {len(building_obj.data.vertices):,} vertices")
-        
-        return building_obj
+        return self._build_buildings(context, dem_obj, props, new_objs)
     
     def add_water_bodies(self, context, dem_obj, props):
-        """Import water bodies from shapefile and project onto terrain
-        
-        Workflow matching buildings:
-        1. Import shapefile (handle CRS issues)
-        2. Pre-prune vertices far outside terrain (keep connected)
-        3. Subdivide to densify
-        4. Lift and shrinkwrap
-        5. Prune vertices that didn't shrinkwrap
-        6. Bisect cut at terrain boundaries
-        7. Move below terrain and extrude upward
-        """
+        """Import water polygons (lakes, ponds, rivers mapped as areas) from a
+        shapefile and build them on the terrain; see _build_water()."""
         print(f"  Importing water bodies from: {os.path.basename(props.water_shapefile)}")
         
         before = set(context.scene.objects)
@@ -4278,7 +4948,7 @@ class DEMPRINT_OT_Process(Operator):
         
         # Method 1: Try importing with default settings
         try:
-            result = bpy.ops.importgis.shapefile(filepath=props.water_shapefile)
+            result = _import_shapefile(props.water_shapefile)
             if result == {'FINISHED'}:
                 imported = True
         except Exception as e:
@@ -4334,224 +5004,432 @@ class DEMPRINT_OT_Process(Operator):
             print("  No objects imported from water shapefile")
             return None
         
-        water_obj = new_objs[0]
-        water_obj.name = "Water_Bodies"
-        initial_verts = len(water_obj.data.vertices)
-        print(f"  Imported {initial_verts:,} vertices")
-        
-        if initial_verts == 0:
-            print("  WARNING: Water shapefile imported but has no vertices")
-            bpy.data.objects.remove(water_obj, do_unlink=True)
+        return self._build_water(context, dem_obj, props, new_objs)
+    
+    def _tile_frame(self, dem_obj, props):
+        mw = dem_obj.matrix_world
+        bb = [mw @ Vector(c) for c in dem_obj.bound_box]
+        f = dict(min_x=min(v.x for v in bb), max_x=max(v.x for v in bb),
+                 min_y=min(v.y for v in bb), max_y=max(v.y for v in bb),
+                 top_z=max(v.z for v in bb), base_z=min(v.z for v in bb))
+        f["k"] = (f["max_x"] - f["min_x"]) / props.output_width   # DEM units per print mm
+        return f
+
+    def _terrain_sampler(self, context, dem_obj, fr):
+        """Function (x, y) -> terrain surface z (nan off the terrain)."""
+        from mathutils.bvhtree import BVHTree
+        mw = dem_obj.matrix_world
+        bvh = BVHTree.FromObject(dem_obj, context.evaluated_depsgraph_get())
+        inv = mw.inverted()
+        ray_dir = (inv.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        ray_z = fr["top_z"] + 10.0 * fr["k"]
+        tiny = 0.01 * fr["k"]
+
+        def sample(x, y):
+            x = min(max(x, fr["min_x"] + tiny), fr["max_x"] - tiny)
+            y = min(max(y, fr["min_y"] + tiny), fr["max_y"] - tiny)
+            hit, _n, _f, _d = bvh.ray_cast(inv @ Vector((x, y, ray_z)), ray_dir)
+            return float("nan") if hit is None else (mw @ hit).z
+        return sample
+
+    def _import_polygons(self, context, shp_path, imported_objs, fr):
+        """Polygons near this tile from a BlenderGIS shapefile import:
+        a list of dict(outer, holes, attrs), coordinates in Blender units.
+
+        BlenderGIS gives one face per ring (holes included) and drops the
+        attribute table. Faces are matched back to their records (in order,
+        or by position when the order doesn't fit) so each polygon gets its
+        fields; holes are rings inside an odd number of other rings of the
+        same feature (ring direction isn't trusted: QGIS writes some outer
+        rings the "wrong" way round)."""
+        import numpy as np
+        faces = []        # (ring array, loop count)
+        for o in imported_objs:
+            if o.type == 'MESH':
+                mwo = o.matrix_world
+                verts = o.data.vertices
+                for poly in o.data.polygons:
+                    pts = []
+                    for vi in poly.vertices:
+                        q = mwo @ verts[vi].co
+                        if not pts or abs(q.x - pts[-1][0]) + abs(q.y - pts[-1][1]) > 1e-9:
+                            pts.append((q.x, q.y))
+                    if len(pts) > 3 and abs(pts[0][0] - pts[-1][0]) + abs(pts[0][1] - pts[-1][1]) < 1e-9:
+                        pts.pop()
+                    faces.append((np.array(pts) if len(pts) >= 3 else None, poly.loop_total))
+            me = o.data if o.type == 'MESH' else None
+            bpy.data.objects.remove(o, do_unlink=True)
+            if me is not None and me.users == 0:
+                bpy.data.meshes.remove(me)
+
+        # --- faces -> records
+        recs, face_rec = None, None
+        try:
+            meta = _read_shp_meta(shp_path)
+            dbf = os.path.splitext(shp_path)[0] + ".dbf"
+            recs = _read_dbf(dbf) if os.path.exists(dbf) else None
+        except Exception as e:
+            print(f"  Could not read the shapefile's attribute table: {e}")
+            meta = None
+        if meta is not None and recs is not None:
+            expected = [(ri, n - 1) for ri, (bb, parts) in enumerate(meta) for n in parts if n - 1 >= 3]
+            if len(expected) == len(faces) and \
+                    sum(1 for (ri, n), (_r, lt) in zip(expected, faces) if n == lt) >= 0.9 * len(faces):
+                face_rec = [ri for ri, _n in expected]
+            else:
+                # by position: the record whose bounding box holds the ring
+                ox, oy = _geoscn_origin(context.scene)
+                boxes = [(i, bb) for i, (bb, _p) in enumerate(meta) if bb]
+                face_rec, hits = [], 0
+                for ring, _lt in faces:
+                    if ring is None:
+                        face_rec.append(None); continue
+                    cx = float(ring[:, 0].mean()) + ox; cy = float(ring[:, 1].mean()) + oy
+                    cand = [(abs((bb[2] - bb[0]) * (bb[3] - bb[1])), i) for i, bb in boxes
+                            if bb[0] <= cx <= bb[2] and bb[1] <= cy <= bb[3]]
+                    face_rec.append(min(cand)[1] if cand else None)
+                    hits += bool(cand)
+                if hits < 0.9 * max(len(faces), 1):
+                    face_rec = None
+            if face_rec is None:
+                print("  Attribute table could not be matched to the shapes; using default settings")
+
+        rings = [r for r, _lt in faces]
+        rrec = face_rec if face_rec is not None else [None] * len(faces)
+        keep = [i for i, r in enumerate(rings) if r is not None]
+        if not keep:
+            return []
+
+        def ring_area(r):
+            x, y = r[:, 0], r[:, 1]
+            return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+        def inside(pt, r):
+            x, y = r[:, 0], r[:, 1]
+            x2, y2 = np.roll(x, -1), np.roll(y, -1)
+            cross = (y > pt[1]) != (y2 > pt[1])
+            with np.errstate(divide='ignore', invalid='ignore'):
+                xi = x + (pt[1] - y) * (x2 - x) / (y2 - y)
+            return int(np.count_nonzero(cross & (pt[0] < xi))) % 2 == 1
+
+        boxes = {i: (rings[i][:, 0].min(), rings[i][:, 0].max(), rings[i][:, 1].min(), rings[i][:, 1].max())
+                 for i in keep}
+        areas = {i: abs(ring_area(rings[i])) for i in keep}
+        margin = 2.0 * fr["k"]
+        near = [i for i in keep if boxes[i][1] >= fr["min_x"] - margin and boxes[i][0] <= fr["max_x"] + margin
+                and boxes[i][3] >= fr["min_y"] - margin and boxes[i][2] <= fr["max_y"] + margin]
+        depth, parent = {}, {}
+        for i in near:
+            pt = rings[i][0]
+            cont = [j for j in near if j != i and areas[j] > areas[i] and
+                    (face_rec is None or rrec[j] == rrec[i]) and
+                    boxes[j][0] <= boxes[i][0] and boxes[j][1] >= boxes[i][1] and
+                    boxes[j][2] <= boxes[i][2] and boxes[j][3] >= boxes[i][3] and inside(pt, rings[j])]
+            depth[i] = len(cont)
+            if cont:
+                parent[i] = min(cont, key=lambda j: areas[j])
+        polys = {i: dict(outer=rings[i], holes=[], box=boxes[i],
+                         attrs=(recs[rrec[i]] if (recs is not None and rrec[i] is not None
+                                                  and rrec[i] < len(recs)) else None))
+                 for i in near if depth[i] % 2 == 0}
+        for i in near:
+            if depth[i] % 2 == 1 and parent.get(i) in polys:
+                polys[parent[i]]["holes"].append(rings[i])
+        return list(polys.values())
+
+    def _prism_mesh(self, name, polys, z_lo, z_hi):
+        """One mesh of vertical prisms (polygons with their holes)."""
+        import numpy as np
+        from mathutils.geometry import tessellate_polygon
+        V, F = [], []
+        for pg in polys:
+            loops = [pg["outer"]] + pg["holes"]
+            flat = np.concatenate(loops)
+            lo = pg.get("z_lo", z_lo); hi = pg.get("z_hi", z_hi)
+            try:
+                tris = tessellate_polygon([[Vector((q[0], q[1], 0.0)) for q in lp] for lp in loops])
+            except Exception as e:
+                print(f"  Polygon skipped (could not triangulate: {e})")
+                continue
+            if not tris:
+                continue
+            base = len(V); npt = len(flat)
+            V += [(q[0], q[1], hi) for q in flat] + [(q[0], q[1], lo) for q in flat]
+            for t in tris:
+                F.append((base + t[0], base + t[1], base + t[2]))
+                F.append((base + npt + t[2], base + npt + t[1], base + npt + t[0]))
+            off = 0
+            for lp in loops:
+                m = len(lp)
+                for q in range(m):
+                    a_, b_ = base + off + q, base + off + (q + 1) % m
+                    F.append((a_, b_, b_ + npt, a_ + npt))
+                off += m
+        if not F:
             return None
-        
-        # Get terrain bounds and max Z
-        terrain_bbox = [dem_obj.matrix_world @ Vector(corner) for corner in dem_obj.bound_box]
-        terrain_min_x = min(v.x for v in terrain_bbox)
-        terrain_max_x = max(v.x for v in terrain_bbox)
-        terrain_min_y = min(v.y for v in terrain_bbox)
-        terrain_max_y = max(v.y for v in terrain_bbox)
-        terrain_max_z = max((dem_obj.matrix_world @ v.co).z for v in dem_obj.data.vertices)
-        terrain_min_z = min((dem_obj.matrix_world @ v.co).z for v in dem_obj.data.vertices)
-        
-        print(f"  Terrain bounds: X[{terrain_min_x:.0f}, {terrain_max_x:.0f}] Y[{terrain_min_y:.0f}, {terrain_max_y:.0f}]")
-        print(f"  Terrain Z range: [{terrain_min_z:.0f}, {terrain_max_z:.0f}]")
-        
-        # Pre-prune: Remove vertices far outside terrain
-        margin = 500
-        
-        bpy.context.view_layer.objects.active = water_obj
-        bpy.ops.object.select_all(action='DESELECT')
-        water_obj.select_set(True)
-        
-        mesh = water_obj.data
-        
-        inside_bounds = set()
-        for i, vert in enumerate(mesh.vertices):
-            world_co = water_obj.matrix_world @ vert.co
-            if (terrain_min_x - margin <= world_co.x <= terrain_max_x + margin and
-                terrain_min_y - margin <= world_co.y <= terrain_max_y + margin):
-                inside_bounds.add(i)
-        
-        _wco = [water_obj.matrix_world @ v.co for v in mesh.vertices]
-        connected_to_inside = set(inside_bounds)
-        for edge in mesh.edges:
-            v0, v1 = edge.vertices
-            a, b = _wco[v0], _wco[v1]
-            # Keep an edge if either end is inside, or if its bounding box
-            # overlaps the tile: a long segment can cross the tile with both
-            # ends outside (common for sparse OSM roads in the mountains).
-            if (v0 in inside_bounds or v1 in inside_bounds or
-                    (min(a.x, b.x) <= terrain_max_x + margin and max(a.x, b.x) >= terrain_min_x - margin and
-                     min(a.y, b.y) <= terrain_max_y + margin and max(a.y, b.y) >= terrain_min_y - margin)):
-                connected_to_inside.add(v0)
-                connected_to_inside.add(v1)
-        
-        for face in mesh.polygons:
-            face_verts = list(face.vertices)
-            if any(v in inside_bounds for v in face_verts):
-                connected_to_inside.update(face_verts)
-        
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='DESELECT')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        outside_verts = 0
-        for i, vert in enumerate(mesh.vertices):
-            if i not in connected_to_inside:
-                vert.select = True
-                outside_verts += 1
-        
-        if outside_verts > 0:
-            print(f"  Pre-pruning {outside_verts:,} disconnected vertices outside terrain")
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.delete(type='VERT')
-            bpy.ops.object.mode_set(mode='OBJECT')
-            print(f"  After pre-prune: {len(water_obj.data.vertices):,} vertices")
-        
-        if len(water_obj.data.vertices) == 0:
-            print("  WARNING: No water vertices within terrain bounds")
-            bpy.data.objects.remove(water_obj, do_unlink=True)
+        bm = bmesh.new()
+        bv = [bm.verts.new(v) for v in V]
+        for f in F:
+            try:
+                bm.faces.new([bv[i] for i in f])
+            except ValueError:
+                pass
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        me = bpy.data.meshes.new(name)
+        bm.to_mesh(me); bm.free()
+        return me
+
+    @staticmethod
+    def _rasterize(poly, X, Y):
+        """Boolean mask of grid points inside a polygon's outer ring."""
+        import numpy as np
+        r = poly["outer"]
+        x, y = r[:, 0], r[:, 1]
+        x2, y2 = np.roll(x, -1), np.roll(y, -1)
+        Px, Py = X.ravel(), Y.ravel()
+        res = np.zeros(Px.shape, dtype=bool)
+        for k in range(len(x)):
+            if y[k] == y2[k]:
+                continue
+            c = (y[k] > Py) != (y2[k] > Py)
+            xi = x[k] + (Py - y[k]) * (x2[k] - x[k]) / (y2[k] - y[k])
+            res ^= c & (Px < xi)
+        return res.reshape(X.shape)
+
+    def _build_water(self, context, dem_obj, props, imported_objs):
+        """Turn imported water polygons into a solid on the terrain.
+
+        Lakes, ponds and reservoirs get a flat surface at the water level
+        (the median terrain height inside the outline; LiDAR DEMs flatten
+        water). Rivers and other flowing water follow the terrain. Each
+        polygon is triangulated with its islands into a prism, and the
+        prisms are intersected with a slab that runs from Water Depth below
+        to Water Height above the water surface, over this tile only.
+        """
+        import numpy as np
+        fr = self._tile_frame(dem_obj, props)
+        k = fr["k"]
+        polys = self._import_polygons(context, props.water_shapefile, imported_objs, fr)
+        if not polys:
+            print("  No water on this tile")
             return None
-        
-        # Subdivide to densify. Water bodies can be very large polygons, so we use
-        # many subdivision levels (7) to give shrinkwrap a dense vertex grid to
-        # sample the terrain, and to give the bisect cuts at tile boundaries a
-        # very clean straight edge with closely-spaced verts along the cut line.
-        print(f"  Subdividing to densify...")
-        bpy.context.view_layer.objects.active = water_obj
-        bpy.ops.object.select_all(action='DESELECT')
-        water_obj.select_set(True)
-        
-        subsurf = water_obj.modifiers.new(name="Subdivide", type='SUBSURF')
-        subsurf.subdivision_type = 'SIMPLE'
-        subsurf.levels = 7
-        subsurf.render_levels = 7
-        bpy.ops.object.modifier_apply(modifier=subsurf.name)
-        
-        print(f"  After subdivision: {len(water_obj.data.vertices):,} vertices")
-        
-        # Lift above terrain
-        lift_height = terrain_max_z + self.to_dem(1000)
-        water_obj.location.z = lift_height
-        bpy.ops.object.transform_apply(location=True)
-        print(f"  Lifted water bodies to Z={lift_height:.0f} {self._unit_label}")
-        
-        # Bisect at tile boundaries BEFORE shrinkwrap. This is critical: if we bisect
-        # AFTER shrinkwrap, the cut creates new vertices by interpolating between
-        # shrinkwrapped (low Z) and non-shrinkwrapped (high Z) verts — producing
-        # spurious mid-height vertices that become visible spikes after extrusion.
-        # By bisecting first (when all verts are still at the uniform lift height),
-        # the cut is clean and everything subsequently shrinkwraps together.
-        # use_fill=True seals the cut edges so the polygon remains closed.
-        print(f"  Cutting water bodies at terrain boundaries (pre-shrinkwrap)...")
-        bpy.context.view_layer.objects.active = water_obj
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        bpy.ops.mesh.bisect(
-            plane_co=(terrain_min_x, 0, 0), plane_no=(1, 0, 0),
-            use_fill=True, clear_inner=True, clear_outer=False)
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        bpy.ops.mesh.bisect(
-            plane_co=(terrain_max_x, 0, 0), plane_no=(-1, 0, 0),
-            use_fill=True, clear_inner=True, clear_outer=False)
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        bpy.ops.mesh.bisect(
-            plane_co=(0, terrain_min_y, 0), plane_no=(0, 1, 0),
-            use_fill=True, clear_inner=True, clear_outer=False)
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        bpy.ops.mesh.bisect(
-            plane_co=(0, terrain_max_y, 0), plane_no=(0, -1, 0),
-            use_fill=True, clear_inner=True, clear_outer=False)
-        bpy.ops.object.mode_set(mode='OBJECT')
-        print(f"  After boundary cuts: {len(water_obj.data.vertices):,} vertices")
-        
-        if len(water_obj.data.vertices) == 0:
-            print("  WARNING: No water vertices remaining after bisect")
-            bpy.data.objects.remove(water_obj, do_unlink=True)
+        mode = getattr(props, "water_level_mode", 'AUTO')
+
+        def flowing(pg):
+            if mode == 'LEVEL':
+                return False
+            if mode == 'FOLLOW':
+                return True
+            a = pg["attrs"]
+            if a:
+                vals = {str(v).lower() for v in a.values() if v}
+                if vals & FLOWING_WATER_TAGS:
+                    return True
+                if a.get("water") or a.get("natural") or a.get("landuse") or a.get("fclass"):
+                    return False
+            # untagged: long and thin looks like a river
+            r = pg["outer"]
+            per = float(np.sum(np.hypot(*(np.roll(r, -1, axis=0) - r).T)))
+            x, y = r[:, 0], r[:, 1]
+            area = abs(0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+            return per > 0 and 4 * math.pi * area / per ** 2 < 0.05
+
+        for pg in polys:
+            pg["flow"] = flowing(pg)
+        n_level = sum(1 for pg in polys if not pg["flow"])
+        n_holes = sum(len(pg["holes"]) for pg in polys)
+        print(f"  Water: {len(polys)} polygon(s) on or near this tile "
+              f"({n_level} level, {len(polys) - n_level} following the terrain)"
+              + (f", {n_holes} island(s)" if n_holes else ""))
+
+        prism_me = self._prism_mesh("Water_Prism", polys, fr["base_z"] - 10 * k, fr["top_z"] + 10 * k)
+        if prism_me is None:
+            print("  WARNING: no water polygons could be built")
             return None
-        
-        # Apply shrinkwrap modifier AFTER bisect. Now all remaining verts are inside
-        # the tile XY bounds, so shrinkwrap should succeed for all of them.
-        # project_limit=0 removes any max-distance limit on the projection.
-        shrinkwrap = water_obj.modifiers.new(name="Shrinkwrap", type='SHRINKWRAP')
-        shrinkwrap.target = dem_obj
-        shrinkwrap.wrap_method = 'PROJECT'
-        shrinkwrap.use_project_z = True
-        shrinkwrap.use_negative_direction = True
-        shrinkwrap.use_positive_direction = False
-        shrinkwrap.project_limit = 0.0  # 0 = unlimited projection distance
-        
-        bpy.ops.object.modifier_apply(modifier=shrinkwrap.name)
-        print(f"  Shrinkwrap applied")
-        
-        # Safety prune: if any verts are still high above terrain, they couldn't find
-        # a face below to project onto (concave terrain edge artifact). Remove them.
-        threshold_z = terrain_max_z + self.to_dem(100)
-        
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='DESELECT')
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        mesh = water_obj.data
-        high_verts = 0
-        for vert in mesh.vertices:
-            world_co = water_obj.matrix_world @ vert.co
-            if world_co.z > threshold_z:
-                vert.select = True
-                high_verts += 1
-        
-        if high_verts > 0:
-            print(f"  Safety prune: {high_verts:,} vertices still above terrain after shrinkwrap")
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.delete(type='VERT')
-            bpy.ops.object.mode_set(mode='OBJECT')
-        
-        remaining_verts = len(water_obj.data.vertices)
-        print(f"  After safety prune: {remaining_verts:,} vertices")
-        
-        if remaining_verts == 0:
-            print("  WARNING: No water vertices remaining")
-            bpy.data.objects.remove(water_obj, do_unlink=True)
+        prism = bpy.data.objects.new("Water_Prism", prism_me)
+        context.collection.objects.link(prism)
+
+        # --- slab over the water's footprint on this tile
+        step = 0.4 * k
+        fx0 = max(fr["min_x"], min(pg["box"][0] for pg in polys) - step)
+        fx1 = min(fr["max_x"], max(pg["box"][1] for pg in polys) + step)
+        fy0 = max(fr["min_y"], min(pg["box"][2] for pg in polys) - step)
+        fy1 = min(fr["max_y"], max(pg["box"][3] for pg in polys) + step)
+
+        def drop_prism():
+            bpy.data.objects.remove(prism, do_unlink=True)
+            if prism_me.users == 0:
+                bpy.data.meshes.remove(prism_me)
+
+        if fx1 - fx0 < step or fy1 - fy0 < step:
+            drop_prism()
+            print("  No water on this tile")
             return None
-        
-        # Remove loose geometry
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        bpy.ops.mesh.delete_loose()
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        final_verts = len(water_obj.data.vertices)
-        if final_verts == 0:
-            print("  WARNING: No water geometry remaining")
-            bpy.data.objects.remove(water_obj, do_unlink=True)
+        xs = np.linspace(fx0, fx1, max(2, int(math.ceil((fx1 - fx0) / step)) + 1))
+        ys = np.linspace(fy0, fy1, max(2, int(math.ceil((fy1 - fy0) / step)) + 1))
+        nx, ny = len(xs), len(ys)
+        sample = self._terrain_sampler(context, dem_obj, fr)
+        T = np.array([[sample(x, y) for x in xs] for y in ys])
+        if np.isnan(T).all():
+            drop_prism()
+            print("  WARNING: could not sample the terrain under the water")
             return None
-        
-        print(f"  Final water vertices: {final_verts:,}")
-        
-        # Move water below terrain surface
-        water_obj.location.z = -self.to_dem(props.water_depth)
-        bpy.ops.object.transform_apply(location=True)
-        print(f"  Moved water {props.water_depth}m below surface ({self.to_dem(props.water_depth):.2f} {self._unit_label})")
-        
-        # Extrude water upward
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        
-        extrude_height = self.to_dem(props.water_depth + props.water_height)
-        bpy.ops.mesh.extrude_region_move(
-            TRANSFORM_OT_translate={"value": (0, 0, extrude_height)}
-        )
-        bpy.ops.object.mode_set(mode='OBJECT')
-        
-        print(f"  Extruded water {props.water_depth + props.water_height}m "
-              f"({props.water_height}m above terrain)")
-        print(f"✓ Water bodies added: {len(water_obj.data.vertices):,} vertices")
-        
+        if np.isnan(T).any():
+            T = np.where(np.isnan(T), np.nanmin(T), T)
+        X, Y = np.meshgrid(xs, ys)
+        S = T.copy()                      # water surface before Water Height
+        owner = np.full(T.shape, -1)
+        levels = []
+        n_given = 0
+        for idx, pg in enumerate(polys):
+            if pg["flow"]:
+                continue
+            m = self._rasterize(pg, X, Y)
+            given = _attr_signed(pg["attrs"], "level") if pg["attrs"] else None
+            if not m.any():
+                # small pond between grid points: use the terrain at its centre
+                c = pg["outer"].mean(axis=0)
+                lvl = sample(float(c[0]), float(c[1]))
+                m = (np.abs(X - c[0]) <= step) & (np.abs(Y - c[1]) <= step)
+            else:
+                lvl = float(np.median(T[m]))
+            if given is not None:
+                lvl = given          # from the QGIS plugin, measured on the full DEM
+                n_given += 1
+            if not np.isfinite(lvl):
+                continue
+            # one grid step past the outline, so the surface stays flat to the shore
+            grow = m.copy()
+            grow[1:, :] |= m[:-1, :]; grow[:-1, :] |= m[1:, :]
+            grow[:, 1:] |= m[:, :-1]; grow[:, :-1] |= m[:, 1:]
+            grow &= (owner < 0) | m
+            S[grow] = lvl
+            owner[grow] = idx
+            levels.append(lvl)
+        if levels:
+            print(f"  Level water surfaces: {len(levels)} (e.g. {levels[0]:.1f} {self._unit_label})"
+                  + (f"; {n_given} level(s) from the shapefile" if n_given else ""))
+        up = self.to_dem(props.water_height)
+        down = self.to_dem(props.water_depth)
+        top = np.column_stack([X.ravel(), Y.ravel(), (S + up).ravel()])
+        bot = np.column_stack([X.ravel(), Y.ravel(), (np.minimum(T, S) - down).ravel()])
+        Vs = np.concatenate([top, bot])
+        N = nx * ny
+        J, I = np.meshgrid(np.arange(ny - 1), np.arange(nx - 1), indexing='ij')
+        a_ = (J * nx + I).ravel(); b_ = a_ + 1; c_ = a_ + nx + 1; d_ = a_ + nx
+        tris = [np.column_stack([a_, b_, c_]), np.column_stack([a_, c_, d_]),
+                np.column_stack([a_, c_, b_]) + N, np.column_stack([a_, d_, c_]) + N]
+        ring_ids = ([i for i in range(nx)] + [j * nx + nx - 1 for j in range(1, ny)] +
+                    [(ny - 1) * nx + i for i in range(nx - 2, -1, -1)] +
+                    [j * nx for j in range(ny - 2, 0, -1)])
+        rp = np.array(ring_ids); rq = np.roll(rp, -1)
+        tris += [np.column_stack([rp, rp + N, rq + N]), np.column_stack([rp, rq + N, rq])]
+        slab_me = _mesh_from_arrays("Water_Bodies", Vs.astype(np.float32), np.concatenate(tris))
+        water_obj = bpy.data.objects.new("Water_Bodies", slab_me)
+        context.collection.objects.link(water_obj)
+
+        ok = self._boolean_apply(water_obj, prism, 'INTERSECT', "water outline")
+        drop_prism()
+        if not ok or len(water_obj.data.polygons) == 0:
+            print("  WARNING: water outline could not be applied; no water on this tile")
+            me = water_obj.data
+            bpy.data.objects.remove(water_obj, do_unlink=True)
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+            return None
+        print(f"✓ Water bodies added: {len(water_obj.data.polygons):,} faces "
+              f"({props.water_height:.2f} m above, {props.water_depth:.2f} m below the surface)")
         return water_obj
+
+    def _build_buildings(self, context, dem_obj, props, imported_objs):
+        """Buildings as flat-roofed prisms from their exact footprints.
+
+        Height per building: the shapefile's height field, else levels x
+        Height per Level, else Building Height (all times Height Scale). The
+        roof sits that far above the ground under the footprint (median),
+        and the walls reach Building Depth below its lowest point, so the
+        building is seated in the terrain on a slope too. Buildings that
+        cross the tile edge are cut there."""
+        import numpy as np
+        fr = self._tile_frame(dem_obj, props)
+        k = fr["k"]
+        polys = self._import_polygons(context, props.building_shapefile, imported_objs, fr)
+        # only footprints that reach into the tile
+        polys = [pg for pg in polys if pg["box"][1] > fr["min_x"] and pg["box"][0] < fr["max_x"]
+                 and pg["box"][3] > fr["min_y"] and pg["box"][2] < fr["max_y"]]
+        if not polys:
+            print("  No buildings on this tile")
+            return None
+        sample = self._terrain_sampler(context, dem_obj, fr)
+        use_fields = getattr(props, "building_use_fields", True)
+        per_level = props.building_level_height
+        scale = getattr(props, "building_height_scale", 1.0)
+        down = self.to_dem(props.building_depth)
+        n_h = n_l = n_d = 0
+        heights = []
+        crosses = False
+        for pg in polys:
+            h = None
+            a = pg["attrs"] if use_fields else None
+            if a:
+                h = _attr_number(a, BUILDING_HEIGHT_FIELDS)
+                if h is not None:
+                    n_h += 1
+                else:
+                    lv = _attr_number(a, BUILDING_LEVEL_FIELDS)
+                    if lv is not None:
+                        h = lv * per_level
+                        n_l += 1
+            if h is None:
+                h = props.building_height
+                n_d += 1
+            h *= scale
+            heights.append(h)
+            r = pg["outer"]
+            pts = r if len(r) <= 64 else r[np.linspace(0, len(r) - 1, 64).astype(int)]
+            zs = [sample(float(q[0]), float(q[1])) for q in pts]
+            c = r.mean(axis=0)
+            zs.append(sample(float(c[0]), float(c[1])))
+            zs = np.array([z for z in zs if np.isfinite(z)])
+            if len(zs) == 0:
+                pg["skip"] = True
+                continue
+            ground = float(np.median(zs))
+            roof = ground + self.to_dem(h)
+            roof = max(roof, float(zs.max()) + 0.25 * self.to_dem(h))
+            pg["z_hi"] = roof
+            pg["z_lo"] = float(zs.min()) - down
+            b = pg["box"]
+            crosses |= b[0] < fr["min_x"] or b[1] > fr["max_x"] or b[2] < fr["min_y"] or b[3] > fr["max_y"]
+        polys = [pg for pg in polys if not pg.get("skip")]
+        if not polys:
+            return None
+        me = self._prism_mesh("Buildings", polys, 0.0, 0.0)
+        if me is None:
+            return None
+        bobj = bpy.data.objects.new("Buildings", me)
+        context.collection.objects.link(bobj)
+        if crosses:
+            cut = bpy.data.meshes.new("Building_Tile_Box")
+            bm = bmesh.new()
+            bmesh.ops.create_cube(bm, size=1.0)
+            for v in bm.verts:
+                v.co.x = fr["min_x"] if v.co.x < 0 else fr["max_x"]
+                v.co.y = fr["min_y"] if v.co.y < 0 else fr["max_y"]
+                v.co.z = fr["base_z"] - 100 * k if v.co.z < 0 else fr["top_z"] + 1000 * k
+            bm.to_mesh(cut); bm.free()
+            box = bpy.data.objects.new("Building_Tile_Box", cut)
+            context.collection.objects.link(box)
+            self._boolean_apply(bobj, box, 'INTERSECT', "buildings at the tile edge")
+            bpy.data.objects.remove(box, do_unlink=True)
+            bpy.data.meshes.remove(cut)
+        src = []
+        if n_h: src.append(f"{n_h} from height")
+        if n_l: src.append(f"{n_l} from levels")
+        if n_d: src.append(f"{n_d} default {props.building_height:.0f} m")
+        print(f"✓ Buildings: {len(polys)} on this tile, {min(heights):.1f}-{max(heights):.1f} m tall "
+              f"({', '.join(src)})")
+        return bobj
     
     def add_buildings_cityjson(self, context, dem_obj, props):
         """Import 3D buildings from CityJSON file
@@ -6543,7 +7421,7 @@ class DEMPRINT_OT_Process(Operator):
         
         # Try importing shapefile
         try:
-            result = bpy.ops.importgis.shapefile(filepath=props.road_shapefile)
+            result = _import_shapefile(props.road_shapefile)
             if result == {'FINISHED'}:
                 imported = True
         except Exception as e:
@@ -6721,6 +7599,8 @@ class DEMPRINT_OT_Process(Operator):
         
         remaining_verts = len(road_obj.data.vertices)
         print(f"  After pruning: {remaining_verts:,} vertices")
+        if getattr(props, "_flatten_bridges", False):
+            self._level_bridge_decks(road_obj)
         
         if remaining_verts == 0:
             print("  WARNING: No road vertices remaining")
@@ -6926,7 +7806,7 @@ class DEMPRINT_OT_Process(Operator):
         else:
             # Try importing shapefile
             try:
-                result = bpy.ops.importgis.shapefile(filepath=shapefile)
+                result = _import_shapefile(shapefile)
                 if result == {'FINISHED'}:
                     imported = True
             except Exception as e:
@@ -7098,6 +7978,8 @@ class DEMPRINT_OT_Process(Operator):
         
         remaining_verts = len(trail_obj.data.vertices)
         print(f"  After pruning: {remaining_verts:,} vertices")
+        if getattr(props, "_flatten_bridges", False):
+            self._level_bridge_decks(trail_obj)
         
         if remaining_verts == 0:
             print("  WARNING: No trail vertices remaining")
@@ -7259,7 +8141,7 @@ class DEMPRINT_OT_Process(Operator):
         imported = False
         
         try:
-            result = bpy.ops.importgis.shapefile(filepath=props.fence_shapefile)
+            result = _import_shapefile(props.fence_shapefile)
             if result == {'FINISHED'}:
                 imported = True
         except Exception as e:
@@ -7420,7 +8302,9 @@ class DEMPRINT_OT_Process(Operator):
                 name_field_idx = i
                 break
         
-        if name_field_idx is None:
+        # Roads with only a route number (OSM 'ref', e.g. "US 76") get that
+        ref_field_idx = next((i for i, f in enumerate(fields) if f.lower() == 'ref'), None)
+        if name_field_idx is None and ref_field_idx is None:
             print("  ERROR: No 'name' field found in shapefile")
             return None
         
@@ -7470,17 +8354,25 @@ class DEMPRINT_OT_Process(Operator):
         # So: orig_road_min = shp_min - offset  →  offset = shp_min - orig_road_min
         offset_x = shp_min_x - orig_road_min_x
         offset_y = shp_min_y - orig_road_min_y
+        # Better: BlenderGIS's scene origin is exactly that offset. (The road
+        # object's stored bounds stop matching the file when roads are built
+        # in several width classes, which put labels beside the wrong roads.)
+        _ox, _oy = _geoscn_origin(context.scene)
+        if _ox or _oy:
+            offset_x, offset_y = _ox, _oy
         
         print(f"  Coordinate offset: ({offset_x:.0f}, {offset_y:.0f})")
         
         # Build list of named roads with their geometry in BLENDER coordinates
         named_roads = []
         for shape, record in zip(shapes, records):
-            name = record[name_field_idx]
+            name = record[name_field_idx] if name_field_idx is not None else ""
+            if (not name or not str(name).strip()) and ref_field_idx is not None:
+                name = record[ref_field_idx]
             if not name or not str(name).strip():
                 continue
             
-            name = str(name).strip()
+            name = str(name).strip().split(";")[0]
             points = shape.points
             if len(points) < 2:
                 continue
@@ -7513,6 +8405,18 @@ class DEMPRINT_OT_Process(Operator):
                 named_roads.append((name, blender_points))
         
         print(f"  Found {len(named_roads)} named roads potentially intersecting terrain")
+        
+        # A road is usually several OSM ways with the same name; try the one
+        # with the most length on this tile first, so long (major) roads get
+        # their label on a long stretch instead of on a short stub.
+        def _len_on_tile(pts):
+            t = 0.0
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+                if (terrain_min_x <= x1 <= terrain_max_x and terrain_min_y <= y1 <= terrain_max_y and
+                        terrain_min_x <= x2 <= terrain_max_x and terrain_min_y <= y2 <= terrain_max_y):
+                    t += math.hypot(x2 - x1, y2 - y1)
+            return t
+        named_roads.sort(key=lambda r: -_len_on_tile(r[1]))
         
         if not named_roads:
             print("  WARNING: No named roads found in terrain area")
@@ -8361,6 +9265,9 @@ class DEMPRINT_OT_Process(Operator):
         ix = hx - R0                             # trunk inset at the bed
         iy = hy - R0
         t_wall = props.trunk_wall * k
+        gap = props.trunk_edge_gap * k
+        s_cap = max(min(ix, iy) - gap, 0.0)      # most the trunk may grow outward
+        h_cap = s_cap / tan_t if tan_t > 0 else float("inf")   # height where it stops
         rib = props.cell_rib * k
         boss_r = hole_r + 2.5 * k                # solid boss around each hole
 
@@ -8378,6 +9285,9 @@ class DEMPRINT_OT_Process(Operator):
               f"trunk taper {taper:.0f} deg")
         print(f"  Trunk at the bed: {(width-2*ix)/k:.1f} x {(height-2*iy)/k:.1f} mm, "
               f"corner radius {R0/k:.1f} mm (centred on the holes)")
+        if tan_t > 0:
+            print(f"  Trunk walls go vertical {props.trunk_edge_gap:.1f} mm from the edge, "
+                  f"{h_cap/k:.0f} mm above the bed")
         if ix < 1.0 * k or iy < 1.0 * k:
             print("  WARNING: trunk inset under 1 mm (holes too close to the edge "
                   "or Wall Past Holes too large). Skipping trunk base.")
@@ -8508,6 +9418,9 @@ class DEMPRINT_OT_Process(Operator):
         # ---------------------------------------------------------------
         def axis_lines(lo, hi, inset, bounds):
             special = [lo, hi, lo + inset, hi - inset]
+            if tan_t > 0 and s_cap > 0:
+                # exact grid lines where the trunk wall turns vertical
+                special += [lo + gap - eps, lo + gap, hi - gap, hi - gap + eps]
             for (a, b) in bounds:
                 special += [a, a + eps, b - eps, b]
             uni = np.arange(lo - out, hi + out + step * 0.5, step)
@@ -8557,6 +9470,10 @@ class DEMPRINT_OT_Process(Operator):
             Z_taper = np.where(sdf_base > 0, np.inf, deep)
         else:
             Z_taper = np.maximum(base_z + sdf_base * cot_t, deep)
+            # Stop leaning outward Trunk Edge Gap short of the tile edge: above
+            # that height the trunk wall is vertical, so on tall tiles the
+            # flare still has room and tiles only touch along the edge wall.
+            Z_taper = np.where(sdf_base > s_cap + tiny, np.inf, Z_taper)
         L = np.minimum(L_flare, Z_taper)
         active = L > deep
 
@@ -8692,7 +9609,8 @@ class DEMPRINT_OT_Process(Operator):
             pv = pv[~np.isnan(pv)]
             if len(pv) == 0 or denom <= 0:
                 return 0.0
-            return max((pv.min() - band - base_z - inset * cot_f) / denom, 0.0)
+            # Only the leaning part of the wall: above h_cap it is vertical
+            return min(max((pv.min() - band - base_z - inset * cot_f) / denom, 0.0), h_cap)
 
         def put_on_face(name, text, h, along):
             _p, _c, _ce, _i, (ox, oy), (rx, ry), base_pt, _hl = faces[name]
@@ -8869,7 +9787,8 @@ class DEMPRINT_OT_Process(Operator):
                     if _open:
                         print(f"    {obj.name}: not watertight; left unclipped under the trunk")
                         continue
-                    self._boolean_apply(obj, env, 'INTERSECT', obj.name, keep_on_fail=True)
+                    self._boolean_apply(obj, env, 'INTERSECT', obj.name, keep_on_fail=True,
+                                        nochange_ok=True)
         elif label_obj:
             bpy.data.objects.remove(label_obj, do_unlink=True)
             label_obj = None
@@ -8983,6 +9902,10 @@ class DEMPRINT_OT_Process(Operator):
 
         used = []
         reprojected = set()
+        # An image named like the DEM tile (per-tile imagery from the QGIS
+        # plugin) goes first; once the tile is covered the rest are skipped.
+        _stem = os.path.splitext(os.path.basename(props.dem_file))[0].lower()
+        index = sorted(index, key=lambda e: os.path.splitext(os.path.basename(e[0]))[0].lower() != _stem)
         for path, hdr in index:
             img_epsg = int(props.imagery_crs.upper().replace("EPSG:", "")) \
                 if props.imagery_crs.strip() else hdr.get("epsg")
@@ -9049,7 +9972,7 @@ class DEMPRINT_OT_Process(Operator):
               + ("" if coverage > 0.999 else " (gaps use the base color)"))
         for e in sorted(reprojected):
             print(f"  Imagery reprojected EPSG:{e} -> EPSG:{dem_epsg}")
-        return {"png": png, "M": M, "N": N, "pad": pad}
+        return {"png": png, "M": M, "N": N, "pad": pad, "tex": out}
 
     def export_textured_terrain(self, context, dem_obj, props, info):
         """UV-map the (scaled, exported) terrain to the baked texture and
@@ -9098,9 +10021,36 @@ class DEMPRINT_OT_Process(Operator):
         context.view_layer.objects.active = dem_obj
         base = self._output_base(props, "_terrain")
         written = []
+        if props.imagery_format == 'VCOL':
+            # Photo colour on every vertex of an upward-facing face, base
+            # colour on the rest; written as "v x y z r g b" lines.
+            tex = info.get("tex")
+            if tex is None:
+                tex = np.zeros((H, N, 3), dtype=np.uint8)
+            vtop = np.zeros(nv, dtype=bool)
+            vtop[vi[top[poly_of_loop]]] = True
+            cu = np.clip(((co[:, 0] - x0) / (x1 - x0) * N).astype(np.int64), 0, N - 1)
+            rv = np.clip(((1.0 - (co[:, 1] - y0) / (y1 - y0)) * M).astype(np.int64), 0, M - 1)
+            rgb = np.where(vtop[:, None], tex[rv, cu], tex[H - 1, 0][None, :]).astype(np.float32) / 255.0
+            for ca in list(me.color_attributes):
+                me.color_attributes.remove(ca)
+            ca = me.color_attributes.new("Imagery", 'BYTE_COLOR', 'POINT')
+            ca.data.foreach_set("color_srgb", np.column_stack([rgb, np.ones(nv, np.float32)]).ravel())
+            me.color_attributes.active_color = ca
+            bpy.ops.wm.obj_export(filepath=base + ".obj", export_selected_objects=True,
+                                  export_uv=False, export_normals=False, export_materials=False,
+                                  export_colors=True, export_triangulated_mesh=True,
+                                  forward_axis='Y', up_axis='Z',
+                                  apply_modifiers=True, global_scale=1.0)
+            mtl = base + ".mtl"
+            if os.path.exists(mtl):
+                os.remove(mtl)
+            written += [base + ".obj"]
+            print(f"  Vertex colours: {int(vtop.sum()):,} of {nv:,} vertices carry the photo")
         if props.imagery_format in ('OBJ', 'BOTH'):
             bpy.ops.wm.obj_export(filepath=base + ".obj", export_selected_objects=True,
                                   export_uv=True, export_normals=False, export_materials=True,
+                                  export_triangulated_mesh=True,
                                   path_mode='STRIP', forward_axis='Y', up_axis='Z',
                                   apply_modifiers=True, global_scale=1.0)
             written += [base + ".obj", base + ".mtl", info["png"]]
@@ -9113,7 +10063,7 @@ class DEMPRINT_OT_Process(Operator):
               f"wrote {', '.join(os.path.basename(w) for w in written)}")
         return written
 
-    def _boolean_apply(self, obj, cutter, operation, label, keep_on_fail=True):
+    def _boolean_apply(self, obj, cutter, operation, label, keep_on_fail=True, nochange_ok=False):
         """Apply a boolean (EXACT, then FLOAT); restore the original on failure."""
         backup = obj.data.copy()
         n_before = len(obj.data.vertices)
@@ -9145,6 +10095,11 @@ class DEMPRINT_OT_Process(Operator):
             if nv > 0 and nv == n_before and _same_bounds(obj, before_bounds):
                 # MANIFOLD refuses non-manifold input with only a warning and
                 # leaves the mesh untouched; treat that as a failure.
+                if nochange_ok:
+                    # a watertight overlay that only grazes the envelope: nothing to trim
+                    print(f"    {label}: nothing to trim")
+                    bpy.data.meshes.remove(backup)
+                    return True
                 print(f"    {label}: {solver} boolean changed nothing, trying next solver")
                 old = obj.data
                 obj.data = backup.copy()
@@ -9595,6 +10550,36 @@ class DEMPRINT_OT_BatchProcess(Operator):
         return {'FINISHED'}
 
 
+class DEMPRINT_OT_LoadQGISProject(Operator):
+    """Fill in the settings from a QGIS Terrain Tile Prep project (project.json or
+README_BLENDER.txt): batch folder, print width, imagery, OSM layers and output folder"""
+    bl_idname = "demprint.load_qgis_project"
+    bl_label = "Load QGIS Tile Prep Project"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    filter_glob: StringProperty(default="*.json;*.txt", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        if not self.filepath or not os.path.exists(self.filepath):
+            self.report({'ERROR'}, "Pick the project's project.json or README_BLENDER.txt")
+            return {'CANCELLED'}
+        try:
+            changes = apply_qgis_project(context.scene.dem_print_props, self.filepath)
+        except Exception as e:
+            self.report({'ERROR'}, f"Could not read the project: {e}")
+            return {'CANCELLED'}
+        print(f"\nLoaded QGIS project settings from {self.filepath}:")
+        for name, value in changes:
+            print(f"  {name} = {value}")
+        self.report({'INFO'}, f"Loaded {len(changes)} settings from the QGIS project")
+        return {'FINISHED'}
+
+
 class DEMPRINT_OT_ShowOutput(Operator):
     """Load every tile in the output folder side by side (simplified or full detail,
     per Show Batch When Done)"""
@@ -9647,6 +10632,9 @@ class DEMPRINT_PT_MainPanel(Panel):
         layout = self.layout
         props = context.scene.dem_print_props
         
+        layout.operator("demprint.load_qgis_project", icon='IMPORT',
+                        text="Load QGIS Tile Prep Project...")
+        
         # Input
         box = layout.box()
         box.label(text="Input:", icon='FILE')
@@ -9662,6 +10650,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         box = layout.box()
         box.label(text="Print Size:", icon='ARROW_LEFTRIGHT')
         box.prop(props, "output_width")
+        box.prop(props, "close_tile_seams")
         
         # Quality
         box = layout.box()
@@ -9688,6 +10677,7 @@ class DEMPRINT_PT_MainPanel(Panel):
             box.prop(props, "trunk_edge_wall")
             box.prop(props, "trunk_overhang_angle")
             box.prop(props, "trunk_taper_angle")
+            box.prop(props, "trunk_edge_gap")
             box.prop(props, "trunk_hole_margin")
             box.prop(props, "trunk_hollow")
             if props.trunk_hollow == 'AUTO':
@@ -9755,9 +10745,13 @@ class DEMPRINT_PT_MainPanel(Panel):
             
             if props.building_source == 'SHAPEFILE':
                 box.prop(props, "building_shapefile", text="Shapefile")
+                box.prop(props, "building_use_fields")
+                if props.building_use_fields:
+                    _draw_length(box, props, "building_level_height")
                 _draw_length(box, props, "building_height")
+                box.prop(props, "building_height_scale")
                 _draw_length(box, props, "building_depth")
-                box.label(text="2D footprints extruded to height", icon='INFO')
+                box.label(text="Footprints with flat roofs at their own height", icon='INFO')
             
             elif props.building_source == 'CITYJSON':
                 box.prop(props, "building_cityjson", text="CityJSON")
@@ -9799,6 +10793,12 @@ class DEMPRINT_PT_MainPanel(Panel):
         if props.add_roads:
             box.prop(props, "road_shapefile", text="Shapefile")
             _draw_length(box, props, "road_width")
+            box.prop(props, "width_by_class")
+            if props.width_by_class:
+                row = box.row(align=True)
+                row.prop(props, "road_major_scale")
+                row.prop(props, "road_minor_scale")
+            box.prop(props, "level_bridges")
             _draw_length(box, props, "road_height")
             _draw_length(box, props, "road_depth")
             box.label(text="Exported as separate STL", icon='INFO')
@@ -9817,6 +10817,8 @@ class DEMPRINT_PT_MainPanel(Panel):
         if props.add_trails:
             box.prop(props, "trail_shapefile", text="Shapefile")
             _draw_length(box, props, "trail_width")
+            if props.width_by_class:
+                box.prop(props, "trail_track_scale")
             _draw_length(box, props, "trail_height")
             _draw_length(box, props, "trail_depth")
             box.label(text="Exported as separate STL", icon='INFO')
@@ -9861,9 +10863,25 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.prop(props, "add_water")
         if props.add_water:
             box.prop(props, "water_shapefile", text="Shapefile")
+            box.prop(props, "water_level_mode", text="Surface")
             _draw_length(box, props, "water_height")
             _draw_length(box, props, "water_depth")
+            box.label(text="Lakes and rivers mapped as areas", icon='INFO')
             box.label(text="Exported as separate STL", icon='EXPORT')
+        
+        # Streams
+        box = layout.box()
+        box.label(text="Streams:", icon='MOD_OCEAN')
+        box.prop(props, "add_streams")
+        if props.add_streams:
+            box.prop(props, "stream_shapefile", text="Shapefile")
+            _draw_length(box, props, "stream_width")
+            if props.width_by_class:
+                box.prop(props, "stream_river_scale")
+            _draw_length(box, props, "stream_height")
+            _draw_length(box, props, "stream_depth")
+            box.label(text="Streams and rivers drawn as lines", icon='INFO')
+            box.label(text="Exported as _streams STL (water colour)", icon='EXPORT')
         
         # Boundary Clip
         box = layout.box()
@@ -9901,6 +10919,7 @@ class DEMPRINT_PT_MainPanel(Panel):
         box.label(text="Batch Processing:", icon='FILE_FOLDER')
         box.prop(props, "batch_folder", text="DEM Folder")
         box.prop(props, "batch_recursive")
+        box.prop(props, "use_tile_layers")
         box.prop(props, "batch_show_result")
         if props.batch_show_result == 'PREVIEW':
             box.prop(props, "batch_preview_triangles")
@@ -10280,6 +11299,7 @@ classes = (
     DEMPRINT_OT_BatchProcess,
     DEMPRINT_OT_BundleOutput,
     DEMPRINT_OT_ShowOutput,
+    DEMPRINT_OT_LoadQGISProject,
     DEMPRINT_OT_DiagnoseBuildings,
     DEMPRINT_OT_DiagnoseCityJSON,
     DEMPRINT_PT_MainPanel,
@@ -10290,7 +11310,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.dem_print_props = PointerProperty(type=DEMPrintProperties)
     print("\n" + "="*70)
-    print("DEM to 3D Print STL v9.8")
+    print("DEM to 3D Print STL v" + ".".join(str(v) for v in bl_info["version"]))
     print("="*70)
     print("Features: Boundary clip, Water bodies, Mounting holes, CityJSON, Shapefiles, Batch")
     print("Compatibility: Blender 4.5+ and 5.0+")
